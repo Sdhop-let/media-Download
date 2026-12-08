@@ -55,8 +55,7 @@ class DownloadService : Service() {
                                 if (skipped > 0) append(" · 跳过重复 $skipped")
                             }
                             val n = buildNotif("下载完成", text, 100, true).also { currentNotif = it }
-                            NotificationManagerCompat.from(this@DownloadService)
-                                .notify(NOTIF_ID, n)
+                            notifyIfPermitted(n)
                             delay(3000)
                         }
                         stopSelf()
@@ -71,12 +70,18 @@ class DownloadService : Service() {
                     val bytes = fmtBytes(active.sumOf { it.bytes })
                     val n = buildNotif("正在下载 ${active.size} 个任务", "$done/$total 个文件 · $bytes", done * 100 / total, live)
                     currentNotif = n
-                    NotificationManagerCompat.from(this@DownloadService)
-                        .notify(NOTIF_ID, n)
+                    notifyIfPermitted(n)
                 }
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun notifyIfPermitted(notification: Notification) {
+        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            NotificationManagerCompat.from(this).notify(NOTIF_ID, notification)
+        }
     }
 
     private fun buildNotif(title: String, text: String, percent: Int?, live: Boolean): Notification {
@@ -97,6 +102,12 @@ class DownloadService : Service() {
             b.setProgress(100, (percent ?: 0).coerceIn(0, 100), percent == null)
         }
         return b.build()
+    }
+
+    /** Android 15+ dataSync FGS quota callback: stop our work promptly instead of timing out. */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        runCatching { Store.tasks.cancelActiveTasksForServiceTimeout() }
+        stopSelf(startId)
     }
 
     override fun onDestroy() {

@@ -10,14 +10,16 @@
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
     <!-- 底部胶囊通知（后台下载完成提示）：TYPE_APPLICATION_OVERLAY 需要 -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
-    <!-- 壁纸取色：读取真实壁纸文件（ColorOS 等引擎壁纸下 getWallpaperColors 不可靠，须读文件自取色；
-         需用户在 设置→应用→特殊权限→所有文件访问 中授权，未授权时自动回退系统取色/种子色） -->
+    <!-- 共享目录导入：用户可选择授予全文件访问，以便按路径增量同步普通公共目录；
+         对其他应用 Android/data 私有目录仍需设备 Root 通道，未授权时应用保留明确的不可访问提示。 -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
         tools:ignore="ScopedStorage" />
     <!-- 审计 P0-2：DB 含完整下载画像、prefs 含平台登录态（auth_token/sessionid），
          禁用云备份防凭据与隐私外泄 -->
     <application
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"

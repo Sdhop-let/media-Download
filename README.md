@@ -6,7 +6,7 @@
 
 Kotlin 2.4 · Jetpack Compose · 内嵌 yt-dlp · 代理自动优选 · 系统分享直达下载
 
-[![Platform](https://img.shields.io/badge/platform-Android%208.0%2B-3DDC84)](#)
+[![Platform](https://img.shields.io/badge/platform-Android%2013%2B%20(API%2033)-3DDC84)](#)
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.4.10-7F52FF)](#)
 [![Compose](https://img.shields.io/badge/Compose-BOM%202025.11-4285F4)](#)
 [![Release](https://img.shields.io/github/v/release/Sdhop-let/media-Download?label=release&color=E9573F)](https://github.com/Sdhop-let/media-Download/releases/latest)
@@ -19,13 +19,17 @@ Kotlin 2.4 · Jetpack Compose · 内嵌 yt-dlp · 代理自动优选 · 系统�
 
 ## 📸 应用预览
 
-| 收件箱 | 素材库 | 设置 |
-|:---:|:---:|:---:|
-| ![收件箱](docs/edqiu-restyle-inbox.png) | ![素材库](docs/edqiu-restyle-library.png) | ![设置](docs/edqiu-restyle-settings.png) |
-| **外观 · 壁纸舞台与强调色** | **深色主题** | **代理优选** |
-| ![外观](docs/edqiu-restyle-appearance.png) | ![深色](docs/edqiu-restyle-dark.png) | ![代理](docs/edqiu-restyle-proxy.png) |
+### 旧版界面预览（历史截图）
 
-> **Edqiu 液态玻璃设计语言**：三层玻璃卡片浮于极光色场舞台之上，悬浮胶囊底栏随选中项变形贴合；强调色一键换肤，按钮、选中态与舞台色域全部由种子色实时派生（HCT 色彩空间）；壁纸舞台支持默认极光或自选图片毛玻璃铺底。
+以下 `edqiu-restyle-*` 截图来自旧版界面，**不代表当前 COUI/ColorOS 风格改版后的 UI**。新界面截图将在真机/模拟器验收后更新。
+
+| 旧版收件箱 | 旧版素材库 | 旧版设置 |
+|:---:|:---:|:---:|
+| ![旧版收件箱](docs/edqiu-restyle-inbox.png) | ![旧版素材库](docs/edqiu-restyle-library.png) | ![旧版设置](docs/edqiu-restyle-settings.png) |
+| **旧版外观** | **旧版深色主题** | **旧版代理页** |
+| ![旧版外观](docs/edqiu-restyle-appearance.png) | ![旧版深色](docs/edqiu-restyle-dark.png) | ![旧版代理](docs/edqiu-restyle-proxy.png) |
+
+> **当前界面风格：COUI / ColorOS 原生应用体验**。当前 Android 界面按浅色蓝色设计（页面底色 `#F0F1F2`、主强调色 `#0080FF`、操作蓝 `#0066CC`），使用不透明实色表面和四项常驻底部导航；不提供深色/强调色切换。设置首页按类别手风琴组织，代理仍从底部「代理」标签进入。以上历史截图仅供查看旧版演进，不是当前视觉验收材料。
 
 ---
 
@@ -42,8 +46,8 @@ Kotlin 2.4 · Jetpack Compose · 内嵌 yt-dlp · 代理自动优选 · 系统�
 ### 核心能力
 
 - **🔗 系统分享直达**：在任意 App 点「分享」选本应用 → 自动捕获链接 → 自动下载，全程零点击（可关闭）
-- **📥 收件箱批量队列**：链接先捕获进收件箱（带作者 / 文案 / 预览图），可单条或自选批量下载；按 URL 去重，失败可重试；右下角 ＋ 按钮随时展开粘贴区并承接剪贴板自动捕获
-- **📚 素材库**：来源 / 分组 / 类型两级筛选 + 时间网格 / 作者手风琴视图，时间线按下载时间倒序；统计面板，全屏图片查看，应用内视频播放；下载完成自动刷新，顶部胶囊一键跳转查看新素材
+- **📥 收件箱批量队列**：链接先捕获进收件箱（带作者 / 文案 / 预览图）；首页「下载」菜单提供粘贴链接、全部下载和多选下载入口；按规范链接去重，失败可重试，任务页提供取消、重试和删除
+- **📚 素材库**：按时间网格 / 作者分组浏览；时间视图支持搜索、来源/媒体类型筛选、下载/发布时间排序，作者视图按素材数量排序；有统计、分页、全屏图片查看与应用内视频播放，下载完成自动刷新
 - **🗑 回收站**：删除走软删，可恢复或彻底清除；文件删除失败可重试，另有残留清理兜底
 - **⚡ 代理自动优选**：直连 / 手动 / 端口扫描 / Clash 配置导入（文件 · 粘贴 · URL 订阅），测速评分自动选路，周期复测自动切换；主测速源异常自动换备用源重测
 - **🛡 Root 代理探测**（可选）：root 设备自动识别本机透明代理与代理内核入站并参与优选；非 root 完全静默
@@ -52,7 +56,7 @@ Kotlin 2.4 · Jetpack Compose · 内嵌 yt-dlp · 代理自动优选 · 系统�
 - **🔄 本地导入 / 共享目录**：扫描下载目录重登记；「同步其他目录」以共享引用模式接入任意文件夹——文件留原位、仅登记元数据，文件名 / sidecar 自动识别归并，导入时间按文件真实落盘时刻沉位
 - **👁 外部目录自动监控**：登记的共享目录在应用启动与后台周期（15 分钟）自动增量同步，其他 App 新下载的素材自动入库；对方目录里被清掉的文件会在下次同步时自动解除登记，素材库与磁盘始终保持一致
 - **🖼 全屏同类媒体查看器**：点击素材直接打开查看页，上下滑动只浏览图片或只浏览视频；视频双击暂停，长按查看详细操作
-- **🎨 外观个性化**：主题三态（跟随系统 / 浅色 / 深色）+ 壁纸舞台（默认极光色场 / 自选图片毛玻璃）+ 7 种强调色预设（默认深蓝 / 绯红 / 琥珀 / 青翠 / 湖蓝 / 黛紫 / 玫瑰），全套色板实时派生
+- **🎨 COUI / ColorOS 外观**：当前界面采用固定浅色与蓝色强调，分类设置、表单和状态控件使用实色卡片；旧版文档中提到的深浅主题切换和强调色预设不属于当前 UI
 - **🔔 版本更新检测**：设置 → 关于 → 检查更新，显示 Release 更新说明并提供 APK 下载；推送 `v*` tag 自动构建 APK 并发布 GitHub Release
 
 ---
@@ -60,8 +64,10 @@ Kotlin 2.4 · Jetpack Compose · 内嵌 yt-dlp · 代理自动优选 · 系统�
 ## 📥 下载与安装
 
 - **[下载最新 APK](https://github.com/Sdhop-let/media-Download/releases/latest)**（也可从应用内：设置 → 关于 → 检查更新）
-- 要求 **Android 8.0（API 26）及以上**
-- 构建为 debug 签名，已安装同签名版本可直接覆盖安装、保留数据
+- 要求 **Android 13（API 33）及以上**
+- 新发布的 GitHub Release APK 使用仓库 Secrets 中配置的稳定 release keystore 签名；使用同一 release key 的后续版本可覆盖安装并保留数据
+- 当前 Gradle `defaultConfig` 设置 `applicationIdSuffix = ".preview"`，所以目前构建的 APK 安装包 ID 是 `com.ep.donwnloader.preview`；确认正式包 ID / 签名迁移策略后，再用于覆盖原正式版。
+- 此前通过 CI 发布的 debug 签名 APK 与新的 release 签名不同，**不能原地升级**：若包 ID 也不同，则会作为另一应用安装；卸载旧版会删除该旧应用的本地数据
 - 首次启动授予通知权限（用于后台下载进度通知）
 
 ---
@@ -69,10 +75,10 @@ Kotlin 2.4 · Jetpack Compose · 内嵌 yt-dlp · 代理自动优选 · 系统�
 ## 🚀 快速上手
 
 - **分享下载**：在 X / Instagram / Bluesky App 里点「分享」→ 选「媒体下载器」→ 自动进收件箱并开始下载
-- **粘贴下载**：复制链接后打开 App（前台自动捕获剪贴板），或在收件箱点「粘贴链接」/ 右下角 ＋
-- **批量下载**：收件箱长按进入多选，或点「任务」处理全部
-- **素材管理**：底部「素材库」按时间 / 作者浏览，长按批量删除（进回收站可恢复）
-- **接入已有目录**：设置 → 素材 → 同步其他目录，选中其他下载器（如 Edqiu）的保存目录即可；此后该目录的增删全自动同步，无需再手动扫描
+- **粘贴下载**：复制链接后打开 App（支持前台剪贴板捕获）；也可点首页「下载」→「粘贴链接」打开输入区，粘贴后捕获
+- **批量下载**：点首页「下载」→「全部下载」或「多选下载」；「下载任务」状态页查看进行中、排队和历史任务
+- **素材管理**：底部导航进入「素材库」，按时间 / 作者浏览并使用顶部筛选，长按批量删除（进回收站可恢复）
+- **接入已有目录**：设置 → 素材与存储 → 同步其他目录，选中其他下载器（如 Edqiu）的保存目录即可；此后该目录会按启动/后台周期同步，无需反复手动扫描
 
 ---
 
@@ -86,30 +92,38 @@ Kotlin 2.4 · Jetpack Compose · 内嵌 yt-dlp · 代理自动优选 · 系统�
 
 ## ⚡ 代理配置
 
-设置 → 网络 → 「代理优选」：支持直连 / 手动填入（http / socks5，含 `user:pass` 认证）/ 端口扫描 / **导入 Clash 配置**（文件、粘贴、URL 订阅均支持，base64 订阅自动解码）。导入后自动测速评分并优选，全程自动切换，无需干预。
+从底部「代理」标签进入代理页：支持直连 / 手动填入（HTTP 可选认证 / SOCKS5 无认证）/ 端口扫描 / **导入 Clash 配置**（文件、粘贴、HTTPS 公网订阅均支持，base64 订阅自动解码）。可设置自动优选及复测间隔、独立测速并查看事件日志。
 
-> ⚠️ 加密协议节点（ss / vmess / trojan）暂不支持，导入时自动跳过。
+> ⚠️ 加密协议节点（ss / vmess / trojan）暂不支持，导入时自动跳过。HTTP 代理的 Basic 凭据在到代理服务器的链路上不加密，只对可信代理（优先本机/局域网）使用认证；不支持带认证的 SOCKS5。
 
 ---
 
 ## 🔨 从源码构建
 
 ```bash
-# 环境要求：JDK 21 + Android SDK（API 36）+ Python 3.12（Chaquopy 构建期解释器）
+# 环境要求：JDK 21 + Android SDK（API 36）+ Python 3.12（Chaquopy 构建期解释器）；安装设备需 Android 13 / API 33+
 cd android-app
 ./gradlew assembleDebug
 ```
 
-- 产物默认位于 `android-app/build-epdownloader/app/outputs/apk/debug/app-debug.apk`
+- 产物位于 `<EP_BUILD_DIR>/outputs/apk/debug/app-debug.apk`；未设置时默认是 `android-app/build-epdownloader/app`，若 Windows 检测到旧 D 盘构建目录则继续复用该目录
+- Android SDK 与应用版本配置（`minSdk` / `targetSdk` / `compileSdk`、`versionName` / `versionCode`）位于 `android-app/app/build.gradle.kts`
 - 构建目录可用环境变量 `EP_BUILD_DIR` 覆盖
-- Chaquopy 构建期 Python 解释器路径通过环境变量 `CHAQUOPY_BUILD_PYTHON` 指定（CI 使用 `actions/setup-python` 提供 Python 3.12）
+- Chaquopy 构建期 Python 解释器优先通过环境变量 `CHAQUOPY_BUILD_PYTHON` 指定；Windows 自动采用可用的 `D:/Python312/python.exe`，否则尝试 `python`；CI 使用 `actions/setup-python` 提供 Python 3.12
 - yt-dlp 源码已随仓库直接打包，无需构建期 `pip` 安装
 
 ### 发布新版本
 
-1. 更新 `android-app/app/build.gradle.kts` 中的 `versionName` / `versionCode`；可附 `release/RELEASE_NOTES-<tag>.md`（缺省时 Release 说明自动生成）
-2. 提交并推送 `v*` tag（例如 `v1.3.0`）
-3. GitHub Actions 自动构建 APK、上传 Actions artifact，并将 APK 附加到同 tag 的 GitHub Release
+1. **首次发布只需配置一次签名 Secrets**：在可信任的维护设备上生成并妥善离线备份 release keystore；不要提交 keystore 到仓库。进入仓库 **Settings → Secrets and variables → Actions**，添加以下 repository secrets：
+   - `ANDROID_KEYSTORE_BASE64`：keystore 文件内容的 Base64 编码
+   - `ANDROID_KEYSTORE_PASSWORD`：keystore 密码
+   - `ANDROID_KEY_ALIAS`：密钥别名
+   - `ANDROID_KEY_PASSWORD`：密钥密码
+   后续每次发布必须继续使用同一 keystore 和同一组凭据。CI 会把 keystore 解码到 runner 临时目录，通过环境变量供 Gradle release 签名配置读取并构建 `assembleRelease`；密钥缺失、无法读取或生成 APK 的签名与该 keystore 不一致时，工作流会失败，不会上传或发布 debug 签名 APK。
+2. 在 `android-app/app/build.gradle.kts` 更新 `versionName`，并且**每次发布都递增 `versionCode`**；可附 `release/RELEASE_NOTES-<tag>.md`（缺省时 Release 说明自动生成）。
+3. 提交并推送 `v*` tag（例如 `v1.3.1`）。GitHub Actions 验证 APK 使用配置的 release key 后，上传 Actions artifact 并将 APK 附加到同 tag 的 GitHub Release。
+
+> **签名迁移提醒**：此前通过 CI 发布的 debug 签名 APK 不能原地转换为新的 release 签名更新；安装正式 release 版前需要卸载旧版，卸载会删除本地应用数据。之后使用同一 keystore 签名的版本可正常覆盖升级。
 
 ---
 
@@ -119,7 +133,8 @@ cd android-app
 - Instagram 接口为非官方移动 API，属实验性功能，Cookie 过期需重抓
 - X 主页批量依赖 syndication 接口，限流时失败；配置 Cookie 后可降级重试
 - Cookie 容器登录走系统网络（不受 App 内代理控制），需系统级 VPN / 全局代理配合
-- 代理仅支持 http / socks5，加密协议节点（ss / vmess / trojan）需完整加密内核，暂不支持
+- 代理仅支持 HTTP（可选 Basic 认证）/ 无认证 SOCKS5，加密协议节点（ss / vmess / trojan）需完整加密内核；Clash URL 订阅仅允许 HTTPS 公网地址
+- 单个媒体文件下载上限为 2 GiB，防止异常响应耗尽设备存储
 
 ---
 

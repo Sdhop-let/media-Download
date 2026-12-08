@@ -1,16 +1,6 @@
 package com.ep.donwnloader
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,7 +9,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -27,15 +16,16 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -48,8 +38,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -61,15 +49,16 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private fun statusText(s: String) = when (s) {
-    "queued" -> "排队中"; "running" -> "下载中"; "done" -> "已完成"
-    "canceled" -> "已取消"; "partial" -> "部分完成"; else -> "失败"
+    "queued" -> "排队中"; "running" -> "下载中"; "canceling" -> "正在取消"; "done" -> "已完成"
+    "canceled" -> "已取消"; "partial" -> "部分完成"; "error" -> "失败"; else -> s.ifBlank { "未知状态" }
 }
 
 private fun statusColor(s: String) = when (s) {
-    "done" -> OkColor; "running" -> BsColor; "queued" -> WarnColor
-    "canceled" -> WarnColor; "partial" -> WarnColor; else -> ErrColor
+    "done" -> OkColor; "running" -> OkColor; "queued" -> WarnColor
+    "canceled" -> WarnColor; "canceling" -> WarnColor; "partial" -> WarnColor; else -> ErrColor
 }
 
 private fun inboxStatusText(s: String) = when (s) {
@@ -77,7 +66,7 @@ private fun inboxStatusText(s: String) = when (s) {
 }
 
 private fun inboxStatusColor(s: String) = when (s) {
-    "downloaded" -> OkColor; "downloading" -> BsColor
+    "downloaded" -> OkColor; "downloading" -> OkColor
     "captured" -> WarnColor; else -> ErrColor
 }
 
@@ -86,7 +75,6 @@ private fun platColor(p: String) = when (p) {
     "twitter" -> eq().text; "instagram" -> IgColor; "bluesky" -> BsColor; else -> eq().faint
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DownloadScreen() {
     val ctx = LocalContext.current
@@ -94,14 +82,22 @@ fun DownloadScreen() {
     val inbox by Store.tasks.inbox.collectAsState()
     val scope = rememberCoroutineScope()
     var input by Store.draftInput
-    var pasteOpen by remember { mutableStateOf(false) }
     var showTasks by remember { mutableStateOf(false) }
+    var showTaskHistory by remember { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
+    var showCapture by remember { mutableStateOf(false) }
     var selectMode by remember { mutableStateOf(false) }
     val selectedIds = remember { mutableStateListOf<Long>() }
-    BackHandler(enabled = showTasks) { showTasks = false }
+    BackHandler(enabled = showMenu || showCapture || showTasks || selectMode) {
+        when {
+            showMenu -> showMenu = false
+            showCapture -> showCapture = false
+            showTasks -> { showTasks = false; showTaskHistory = false }
+            selectMode -> { selectMode = false; selectedIds.clear() }
+        }
+    }
     LaunchedEffect(Store.pendingShare) {
-        Store.pendingShare?.let { input = it; Store.pendingShare = null; pasteOpen = true }
+        Store.pendingShare?.let { input = it; Store.pendingShare = null }
     }
     LaunchedEffect(Unit) {
         Store.scope.launch(Dispatchers.IO) {
@@ -111,28 +107,48 @@ fun DownloadScreen() {
         }
     }
 
-    val active = tasks.filter { it.status == "queued" || it.status == "running" }
-    val history = tasks.filter { it.status != "queued" && it.status != "running" }
+    val active = tasks.filter { it.status == "queued" || it.status == "running" || it.status == "canceling" }
+    val history = tasks.filter { it.status != "queued" && it.status != "running" && it.status != "canceling" }
+    val taskStatusCounts = Store.tasks.taskStatusCounts
+    val queuedCount = taskStatusCounts["queued"] ?: 0
+    val cancelingCount = taskStatusCounts["canceling"] ?: 0
+    val runningCount = (taskStatusCounts["running"] ?: 0) + cancelingCount
+    val activeTaskCount = queuedCount + runningCount + cancelingCount
+    val historyTaskCount = (taskStatusCounts.values.sum() - activeTaskCount).coerceAtLeast(0)
     var inboxFilter by remember { mutableStateOf("") }
+    var taskFilter by remember { mutableStateOf("") }
     val filteredInbox = if (inboxFilter.isBlank()) inbox else inbox.filter { it.status == inboxFilter }
-    val pendingCount = inbox.count { it.status == "captured" || it.status == "failed" }
-    val cntCaptured = inbox.count { it.status == "captured" }
-    val cntDownloading = inbox.count { it.status == "downloading" }
-    val cntDone = inbox.count { it.status == "downloaded" }
-    val cntFailed = inbox.count { it.status == "failed" }
+    val selectableInbox = filteredInbox.filter { it.status == "captured" || it.status == "failed" }
+    val visibleTasks = when (taskFilter) {
+        "running" -> active.filter { it.status == "running" }
+        "queued" -> active.filter { it.status == "queued" }
+        else -> active
+    }
+    val visibleTaskTotalCount = when (taskFilter) {
+        "running" -> runningCount
+        "queued" -> queuedCount
+        else -> activeTaskCount
+    }
+    val inboxCounts = Store.tasks.inboxStatusCounts
+    val pendingCount = (inboxCounts["captured"] ?: 0) + (inboxCounts["failed"] ?: 0)
+    val cntCaptured = inboxCounts["captured"] ?: 0
+    val cntDownloading = inboxCounts["downloading"] ?: 0
+    val cntDone = inboxCounts["downloaded"] ?: 0
+    val cntFailed = inboxCounts["failed"] ?: 0
 
-    fun captureText(text: String, collapse: Boolean) {
-        val urls = ShareIn.extractLinks(text)
-        if (urls.isEmpty()) {
-            Store.tasks.toast.value = "未识别到支持的链接（X / Instagram / Bluesky）"
-            return
-        }
-        input = ""
-        if (collapse) pasteOpen = false
-        scope.launch(Dispatchers.IO) {
-            val r = Store.tasks.capture(urls)
-            Store.tasks.toast.value =
-                "已捕获 ${r.added} 条到收件箱" + if (r.dup > 0) "，${r.dup} 条重复跳过" else ""
+    fun captureText(text: String) {
+        scope.launch {
+            val urls = ShareIn.extractLinks(text)
+            if (urls.isEmpty()) {
+                Store.tasks.toast.value = "未识别到支持的链接（X / Instagram / Bluesky）"
+                return@launch
+            }
+            val r = withContext(Dispatchers.IO) { Store.tasks.capture(urls) }
+            input = ""
+            showCapture = false
+            Store.tasks.toast.value = "已捕获 ${r.added} 条到收件箱" +
+                (if (r.dup > 0) "，${r.dup} 条重复跳过" else "") +
+                (if (r.omitted > 0) "，另有 ${r.omitted} 条超出单批次上限" else "")
         }
     }
 
@@ -141,277 +157,314 @@ fun DownloadScreen() {
     Box(Modifier.fillMaxSize()) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp, 6.dp, 16.dp, 124.dp),
+        contentPadding = PaddingValues(start = 16.dp, top = 8.dp, end = 16.dp, bottom = if (selectMode) 96.dp else 24.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        // 顶部：左「任务」/ 中标题 / 右「下载」对称布局（捕获键已删——App 是全自动捕获，
-        // 粘贴入口移到右下角悬浮 ＋）
         item {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                GlassButton(
-                    if (showTasks) "◂ 收件箱" else if (active.isEmpty()) "任务" else "任务 ${active.size}",
-                    onClick = { showTasks = !showTasks },
-                    kind = if (showTasks) ButtonKind.Primary else ButtonKind.Ghost,
-                    modifier = Modifier.width(88.dp))
-                Text("收件箱", textAlign = TextAlign.Center,
-                    fontWeight = FontWeight.Bold, fontSize = 20.sp,
-                    modifier = Modifier.weight(1f))
-                GlassButton(
-                    when {
-                        selectMode -> "下载 ${selectedIds.size}"
-                        pendingCount > 0 -> "下载 $pendingCount"
-                        else -> "下载"
+            when {
+                selectMode -> CouiCenteredPageHeader(
+                    title = "多选下载",
+                    subtitle = "选择待处理链接，一次加入队列",
+                    sideWidth = 64.dp,
+                    trailing = {
+                        CouiTextButton(onClick = { selectMode = false; selectedIds.clear() },
+                            contentPadding = PaddingValues(horizontal = 8.dp)) { Text("取消") }
                     },
-                    enabled = if (selectMode) selectedIds.isNotEmpty() else pendingCount > 0,
-                    onClick = {
-                        if (selectMode) {
-                            if (selectedIds.isNotEmpty()) {
-                                val ids = selectedIds.toList()
-                                scope.launch(Dispatchers.IO) { Store.tasks.downloadInbox(ids) }
-                                selectMode = false
-                                selectedIds.clear()
+                )
+                showTasks -> CouiCenteredPageHeader(
+                    title = "下载任务",
+                    subtitle = "${runningCount} 项正在下载 · ${queuedCount} 项排队中",
+                    sideWidth = 64.dp,
+                    trailing = {
+                        CouiTextButton(onClick = { showTasks = false; showTaskHistory = false },
+                            contentPadding = PaddingValues(horizontal = 8.dp)) { Text("首页") }
+                    },
+                )
+                else -> CouiCenteredPageHeader(
+                    title = "首页",
+                    subtitle = "${inboxCounts.values.sum()} 条链接 · $pendingCount 条待下载",
+                    sideWidth = 88.dp,
+                    trailing = {
+                        Box {
+                            Row(
+                                Modifier.fillMaxWidth().height(44.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(eq().surface2)
+                                    .border(1.dp, eq().rim, RoundedCornerShape(999.dp))
+                                    .clickable { showMenu = !showMenu }
+                                    .padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                            ) {
+                                TabIcon(CouiIconType.Download, eq().primaryContrast, Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("下载", color = eq().text2, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                             }
-                        } else if (pendingCount > 0) showMenu = true
+                            DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                                Text("下载方式", modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                    fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = eq().faint)
+                                DropdownMenuItem(
+                                    text = { Text("全部下载") },
+                                    trailingIcon = { Text("$pendingCount", color = eq().faint, fontSize = 12.sp) },
+                                    onClick = {
+                                        Store.tasks.downloadAllPendingInbox()
+                                        showMenu = false
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("多选下载") },
+                                    trailingIcon = { Text("选择", color = eq().faint, fontSize = 12.sp) },
+                                    onClick = {
+                                        selectMode = true
+                                        selectedIds.clear()
+                                        inboxFilter = ""
+                                        showMenu = false
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("粘贴链接") },
+                                    onClick = {
+                                        val clip = runCatching {
+                                            ctx.getSystemService(android.content.ClipboardManager::class.java)
+                                                .primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                                        }.getOrDefault("")
+                                        if (clip.isNotBlank()) input = clip
+                                        showCapture = true
+                                        showMenu = false
+                                    },
+                                )
+                            }
+                        }
                     },
-                    modifier = Modifier.width(88.dp))
+                )
             }
         }
-        // 可折叠粘贴区（默认隐藏）
+
+        // 手动捕获仍可从下载菜单打开；默认首页保持设计稿的收件箱焦点。
+        if (showCapture && !showTasks && !selectMode) item {
+            CouiCard {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("添加链接", style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                        CouiTextButton(onClick = { showCapture = false }) { Text("收起") }
+                    }
+                    CouiTextField(
+                        value = input,
+                        onValueChange = { input = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        placeholder = "粘贴 X / Instagram / Bluesky 链接，支持多行…",
+                        minLines = 2,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        CouiTextButton(onClick = {
+                            val clipboard = runCatching {
+                                ctx.getSystemService(android.content.ClipboardManager::class.java)
+                                    .primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                            }.getOrDefault("")
+                            if (clipboard.isNotBlank()) {
+                                input = clipboard
+                                captureText(clipboard)
+                            } else Store.tasks.toast.value = "剪贴板没有可用内容"
+                        }) { Text("粘贴剪贴板") }
+                        Spacer(Modifier.weight(1f))
+                        CouiTextButton(onClick = { input = "" }) { Text("清空") }
+                        CouiButton("捕获链接", onClick = { captureText(input) },
+                            enabled = input.isNotBlank())
+                    }
+                }
+            }
+        }
+        if (!selectMode) item {
+            CouiSegmented(
+                options = if (showTasks) listOf(
+                    "进行中 $activeTaskCount",
+                    "历史 $historyTaskCount",
+                ) else listOf(
+                    "收件箱 ${inboxCounts.values.sum()}",
+                    "下载任务 ${taskStatusCounts.values.sum()}",
+                ),
+                selected = if (showTasks) if (showTaskHistory) 1 else 0 else 0,
+                onSelect = { index ->
+                    if (showTasks) showTaskHistory = index == 1
+                    else {
+                        showTasks = index == 1
+                        showTaskHistory = false
+                        taskFilter = ""
+                    }
+                    selectMode = false
+                    selectedIds.clear()
+                    showMenu = false
+                    showCapture = false
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (showTasks && !showTaskHistory) item {
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                CouiFilterChip("全部 $activeTaskCount", taskFilter.isBlank()) { taskFilter = "" }
+                CouiFilterChip("下载中 $runningCount", taskFilter == "running") { taskFilter = "running" }
+                CouiFilterChip("排队中 $queuedCount", taskFilter == "queued") { taskFilter = "queued" }
+            }
+        }
+        if (!showTasks && !selectMode) item {
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                CouiFilterChip("全部 ${inboxCounts.values.sum()}", inboxFilter.isBlank()) { inboxFilter = "" }
+                CouiFilterChip("待下载 $cntCaptured", inboxFilter == "captured") { inboxFilter = "captured" }
+                CouiFilterChip("下载中 $cntDownloading", inboxFilter == "downloading") { inboxFilter = "downloading" }
+                CouiFilterChip("已完成 $cntDone", inboxFilter == "downloaded") { inboxFilter = "downloaded" }
+                CouiFilterChip("失败 $cntFailed", inboxFilter == "failed") { inboxFilter = "failed" }
+            }
+        }
         item {
-            AnimatedVisibility(
-                visible = pasteOpen,
-                enter = expandVertically() + fadeIn(),
-                exit = shrinkVertically() + fadeOut(),
-            ) {
-                GlassCard {
-                    Column(Modifier.padding(12.dp)) {
-                        GlassTextField(
-                            value = input,
-                            onValueChange = { input = it },
-                            modifier = Modifier.fillMaxWidth().height(96.dp),
-                            placeholder = "粘贴 X / Bluesky / Instagram 链接，支持多行批量…",
-                            minLines = 3,
-                        )
-                        Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            TextButton(onClick = { input = "" },
-                                contentPadding = PaddingValues(horizontal = 6.dp)) { Text("清空") }
-                            Spacer(Modifier.weight(1f))
-                            TextButton(onClick = { pasteOpen = false },
-                                contentPadding = PaddingValues(horizontal = 6.dp)) { Text("收起") }
+            Row(Modifier.fillMaxWidth().padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(when {
+                    showTasks && showTaskHistory -> "历史任务"
+                    showTasks && taskFilter == "queued" -> "等待队列"
+                    showTasks && taskFilter == "running" -> "正在下载"
+                    showTasks -> "进行中"
+                    selectMode -> "待下载链接"
+                    else -> "链接列表"
+                }, color = eq().text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f))
+                Text(when {
+                    showTasks && showTaskHistory -> "$historyTaskCount 条"
+                    showTasks -> if (visibleTasks.size < visibleTaskTotalCount)
+                        "${visibleTasks.size} / $visibleTaskTotalCount 项" else "$visibleTaskTotalCount 项"
+                    selectMode -> "${selectableInbox.size} / $pendingCount 项"
+                    else -> "按时间排序"
+                }, color = eq().faint, fontSize = 12.sp)
+            }
+        }
+        if (donePulse != null) {
+            item(key = "download_done_notice") {
+                val pulse = donePulse!!
+                CouiCard {
+                    Row(Modifier.fillMaxWidth().clickable {
+                        Store.tasks.donePulse.value = null
+                        Store.selectedTab = 1
+                    }.padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text("✓", color = eq().primary, fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(end = 10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("下载完成", style = MaterialTheme.typography.titleSmall,
+                                color = eq().text, fontWeight = FontWeight.SemiBold)
+                            Text("已保存 ${pulse.doneFiles} 个新素材", style = MaterialTheme.typography.bodyMedium,
+                                color = eq().text2)
+                        }
+                        CouiTextButton(onClick = { Store.tasks.donePulse.value = null; Store.selectedTab = 1 }) {
+                            Text("查看素材")
                         }
                     }
                 }
             }
         }
         if (showTasks) {
-            // 任务子页：进行中 + 历史任务
-            item {
-                Row(verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(top = 8.dp, start = 4.dp)) {
-                    Text("进行中", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                    Spacer(Modifier.width(8.dp))
-                    Text("${active.size} 个进行中", style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (showTaskHistory) {
+                if (history.isEmpty()) {
+                    item { EmptyState(icon = "✓", title = "还没有历史任务", hint = "完成的下载会显示在这里", compact = true) }
                 }
-            }
-            if (active.isEmpty()) {
-                item { EmptyState(icon = "⏳", title = "队列空闲中",
-                    hint = "添加任务后会在这里实时显示进度", compact = true) }
-            }
-            items(active, key = { "t" + it.id }) { t -> TaskCard(t) }
-
-            item { Text("历史任务", fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
-                modifier = Modifier.padding(top = 6.dp, start = 4.dp)) }
-            if (history.isEmpty()) {
-                item { EmptyState(icon = "🗂️", title = "还没有历史记录",
-                    hint = "完成的任务会在这里留下痕迹", compact = true) }
-            }
-            items(history, key = { "h" + it.id }) { t -> TaskRow(t) }
-        } else {
-            // 收件箱：状态筛选五个胶囊一行等宽
-            item {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilterChip("全部 ${inbox.size}", inboxFilter.isBlank()) { inboxFilter = "" }
-                    FilterChip("待下载 $cntCaptured", inboxFilter == "captured") { inboxFilter = "captured" }
-                    FilterChip("下载中 $cntDownloading", inboxFilter == "downloading") { inboxFilter = "downloading" }
-                    FilterChip("已完成 $cntDone", inboxFilter == "downloaded") { inboxFilter = "downloaded" }
-                    FilterChip("失败 $cntFailed", inboxFilter == "failed") { inboxFilter = "failed" }
+                items(history, key = { "h" + it.id }) { task -> TaskRow(task) }
+                if (historyTaskCount > history.size) item(key = "task_history_load_more") {
+                    CouiButton("加载更早的任务", onClick = {
+                        scope.launch(Dispatchers.IO) { Store.tasks.loadMoreTasks() }
+                    }, kind = ButtonKind.Ghost, modifier = Modifier.fillMaxWidth())
                 }
-            }
-            // 批量选择模式操作栏
-            if (selectMode) {
-                item {
-                    GlassCard {
-                        Row(Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            Text("已选 ${selectedIds.size} 条", fontSize = 12.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.weight(1f))
-                            TextButton(onClick = {
-                                selectedIds.clear()
-                                filteredInbox.filter {
-                                    it.status == "captured" || it.status == "failed"
-                                }.forEach { selectedIds.add(it.id) }
-                            }, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("全选") }
-                            TextButton(onClick = {
-                                selectMode = false
-                                selectedIds.clear()
-                            }, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("取消") }
-                        }
-                    }
+            } else {
+                if (visibleTasks.isEmpty()) item {
+                    EmptyState(icon = "↓",
+                        title = if (taskFilter == "queued") "队列中暂无任务" else "当前没有进行中的任务",
+                        hint = "待下载链接会在这里排队", compact = true)
                 }
-            }
-            if (filteredInbox.isEmpty()) {
-                item {
-                    if (inbox.isEmpty()) {
-                        EmptyState(icon = "📥", title = "收件箱空空如也",
-                            hint = "粘贴一条 X / Instagram / Bluesky 链接，\n或从其他 App 分享过来，会自动收进这里。",
-                            actionText = "粘贴链接", onAction = { pasteOpen = true })
-                    } else {
-                        EmptyState(icon = "🔍", title = "该状态下暂无条目",
-                            hint = "换个状态筛选看看")
-                    }
+                items(visibleTasks, key = { "t" + it.id }) { task ->
+                    TaskCard(task, inbox.firstOrNull { it.taskId == task.id })
                 }
-            }
-            items(filteredInbox, key = { it.id }) { item ->
-                InboxCard(item,
-                    selectMode = selectMode,
-                    selected = item.id in selectedIds,
-                    onToggle = {
-                        if (item.id in selectedIds) selectedIds.remove(item.id)
-                        else selectedIds.add(item.id)
-                    })
-            }
-        }
-    }
-    // 任务完成跳转胶囊：有新素材入库时浮在 tab 栏上方，点击直达素材库顶部
-    AnimatedVisibility(
-            visible = donePulse != null,
-            enter = slideInVertically(initialOffsetY = { it / 2 }) + fadeIn(),
-            exit = slideOutVertically(targetOffsetY = { it / 2 }) + fadeOut(),
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 104.dp),
-        ) {
-            val pulse = donePulse
-            if (pulse != null) {
-                val c = eq()
-                Row(
-                    Modifier.clip(RoundedCornerShape(100.dp))
-                        .background(c.primary.copy(alpha = if (c.isDark) 0.30f else 0.16f))
-                        .border(1.dp, c.primary.copy(alpha = if (c.isDark) 0.45f else 0.28f),
-                            RoundedCornerShape(100.dp))
-                        .clickable {
-                            Store.tasks.donePulse.value = null
-                            Store.selectedTab = 1  // 素材库页随 when(tab) 重建，天然回到顶部新内容
-                        }
-                        .padding(horizontal = 20.dp, vertical = 11.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("✓ 已下载 ${pulse.doneFiles} 个新素材", fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold, color = c.text)
-                    Spacer(Modifier.width(10.dp))
-                    Text("查看素材 →", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = c.primary)
+                if (activeTaskCount > active.size) item(key = "active_task_load_more") {
+                    CouiButton("加载更多进行中任务", onClick = {
+                        scope.launch(Dispatchers.IO) { Store.tasks.loadMoreTasks() }
+                    }, kind = ButtonKind.Ghost, modifier = Modifier.fillMaxWidth())
                 }
-            }
-        }
-
-        // 悬浮 ＋（Edqiu 同款圆角方块主操作）：展开粘贴区并自动捕获剪贴板；粘贴区/批量选择时隐藏
-        AnimatedVisibility(
-            visible = !pasteOpen && !selectMode,
-            enter = scaleIn(spring(dampingRatio = 0.6f, stiffness = 500f)) + fadeIn(),
-            exit = scaleOut(targetScale = 0.8f) + fadeOut(),
-            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 18.dp, bottom = 112.dp),
-        ) {
-            val c = eq()
-            Box(
-                Modifier.size(56.dp)
-                    .shadow(10.dp, RoundedCornerShape(19.dp),
-                        ambientColor = Color.Black.copy(alpha = if (c.isDark) 0.40f else 0.18f),
-                        spotColor = c.glow)
-                    .clip(RoundedCornerShape(19.dp))
-                    .background(Brush.linearGradient(listOf(c.primaryA, c.primary, c.primaryDeep)))
-                    .clickable {
-                        when {
-                            !pasteOpen -> {
-                                pasteOpen = true
-                                // 展开粘贴区的同时，自动捕获剪贴板里的链接
-                                scope.launch(Dispatchers.IO) {
-                                    val clip = runCatching {
-                                        ctx.getSystemService(android.content.ClipboardManager::class.java)
-                                            .primaryClip?.getItemAt(0)?.text?.toString()
-                                    }.getOrNull().orEmpty()
-                                    val urls = ShareIn.extractLinks(clip)
-                                    if (urls.isNotEmpty()) {
-                                        val r = Store.tasks.capture(urls)
-                                        Store.tasks.toast.value = "已从剪贴板捕获 ${r.added} 条" +
-                                            if (r.dup > 0) "，${r.dup} 条重复跳过" else ""
-                                    }
-                                }
+                if (pendingCount > 0) item(key = "queue_summary") {
+                    CouiCard {
+                        Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("$pendingCount 条待下载链接", fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold, color = eq().text)
+                                Text("当前任务完成后按顺序开始", fontSize = 12.sp, color = eq().faint,
+                                    modifier = Modifier.padding(top = 2.dp))
                             }
-                            input.isNotBlank() -> captureText(input, collapse = true)
-                            else -> pasteOpen = false
+                            CouiButton("多选下载", onClick = {
+                                showTasks = false
+                                selectMode = true
+                                selectedIds.clear()
+                                inboxFilter = ""
+                            }, kind = ButtonKind.Ghost)
                         }
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                Text("＋", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
             }
-        }
-    }
-
-    // 下载菜单：全部下载 / 批量下载
-    if (showMenu) {
-        val c = eq()
-        ModalBottomSheet(
-            onDismissRequest = { showMenu = false },
-            containerColor = if (c.isDark) Color(0xF20E1830) else Color(0xCDF4F8FE),
-            scrimColor = Color(0x66000000),
-        ) {
-            Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, bottom = 30.dp)) {
-                Text("下载收件箱", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                Text("待处理 $pendingCount 条（待下载与失败项）",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 2.dp))
-                Spacer(Modifier.height(14.dp))
-                GlassButton("全部下载", onClick = {
-                    val ids = inbox.filter { it.status == "captured" || it.status == "failed" }
-                        .map { it.id }
-                    scope.launch(Dispatchers.IO) { Store.tasks.downloadInbox(ids) }
-                    showMenu = false
-                }, modifier = Modifier.fillMaxWidth())
-                Spacer(Modifier.height(8.dp))
-                GlassButton("批量下载（自选条目）", onClick = {
-                    selectMode = true
-                    selectedIds.clear()
-                    showMenu = false
+        } else {
+            val visibleInbox = if (selectMode) selectableInbox else filteredInbox
+            if (visibleInbox.isEmpty()) item {
+                if (selectMode) {
+                    EmptyState(icon = "↓", title = "没有待下载链接", hint = "收件箱中没有可加入队列的项目", compact = true)
+                } else if (inbox.isEmpty()) {
+                    EmptyState(icon = "↓", title = "收件箱空空如也",
+                        hint = "从其他 App 分享链接，或打开下载菜单粘贴链接。",
+                        actionText = "粘贴链接", onAction = {
+                            val clipboard = runCatching {
+                                ctx.getSystemService(android.content.ClipboardManager::class.java)
+                                    .primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                            }.getOrDefault("")
+                            if (clipboard.isNotBlank()) captureText(clipboard)
+                            else Store.tasks.toast.value = "剪贴板没有可用内容"
+                        })
+                } else EmptyState(icon = "⌕", title = "该状态下暂无条目", hint = "换个状态筛选看看", compact = true)
+            }
+            items(visibleInbox, key = { it.id }) { inboxItem ->
+                InboxCard(
+                    item = inboxItem,
+                    selectMode = selectMode,
+                    selected = inboxItem.id in selectedIds,
+                    showActions = false,
+                    showMinimalSourceAction = !selectMode,
+                    taskProgress = tasks.firstOrNull { it.id == inboxItem.taskId },
+                    onToggle = {
+                        if (inboxItem.id in selectedIds) selectedIds.remove(inboxItem.id)
+                        else selectedIds.add(inboxItem.id)
+                    },
+                )
+            }
+            if (Store.tasks.inboxHasMore) item(key = "inbox_load_more") {
+                CouiButton(if (selectMode) "加载更多待下载链接" else "加载更早的链接", onClick = {
+                    scope.launch(Dispatchers.IO) { Store.tasks.loadMoreInbox() }
                 }, kind = ButtonKind.Ghost, modifier = Modifier.fillMaxWidth())
             }
         }
     }
-}
-
-/** 状态筛选胶囊：五个一行等宽压缩版。 */
-@Composable
-private fun RowScope.FilterChip(label: String, selected: Boolean, onClick: () -> Unit) {
-    val c = eq()
-    Box(
-        Modifier
-            .weight(1f)
-            .clip(RoundedCornerShape(100.dp))
-            .then(
-                if (selected) Modifier.background(c.primary)
-                else Modifier.background(
-                    if (c.isDark) Color(0x14FFFFFF) else Color(0x20FFFFFF))
-                    .border(1.dp, c.rim, RoundedCornerShape(100.dp)))
-            .clickable { onClick() }
-            .padding(vertical = 7.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(label, fontSize = 11.sp,
-            color = if (selected) Color.White else c.text2,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1, textAlign = TextAlign.Center)
+    if (selectMode) {
+        val downloadableIds = selectableInbox.filter { it.id in selectedIds }.map { it.id }
+        Row(
+            Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                .background(eq().surface)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("已选 ${downloadableIds.size} 项", color = eq().text2,
+                fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+            CouiButton("↓ 下载所选", onClick = {
+                scope.launch(Dispatchers.IO) { Store.tasks.downloadInbox(downloadableIds) }
+                selectMode = false
+                selectedIds.clear()
+            }, enabled = downloadableIds.isNotEmpty())
+        }
     }
+    }
+
 }
 
 @Composable
@@ -419,102 +472,103 @@ private fun InboxCard(
     item: InboxItem,
     selectMode: Boolean = false,
     selected: Boolean = false,
+    showActions: Boolean = true,
+    showMinimalSourceAction: Boolean = false,
+    taskProgress: TaskItem? = null,
     onToggle: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
-    GlassCard(topStripe = inboxStatusColor(item.status)) {
-        Row(Modifier.padding(12.dp)) {
-            // 批量选择模式：勾选圈
-            if (selectMode) {
-                Box(
-                    Modifier.size(24.dp).clip(CircleShape)
-                        .then(
-                            if (selected) Modifier.background(eq().accent)
-                            else Modifier.border(1.5.dp, eq().faint, CircleShape))
-                        .clickable { onToggle() },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (selected) Text("✓", color = Color.White,
-                        fontSize = 13.sp, fontWeight = FontWeight.Bold)
+    CouiCard(shape = RoundedCornerShape(14.dp)) {
+        Row(Modifier.padding(if (selectMode) 14.dp else 12.dp)) {
+            if (!selectMode) {
+                // 缩略图与设计稿同为独立方形封面；图片网络仍走应用的代理感知 Coil loader。
+                Box(Modifier.size(76.dp).clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant)) {
+                    val previewSrc = remember(item.previewUrl) { previewThumbUrl(item.previewUrl) }
+                    var previewFailed by remember(item.previewUrl) { mutableStateOf(false) }
+                    if (previewSrc.isNotBlank() && !previewFailed) {
+                        AsyncImage(
+                            model = previewSrc, contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            imageLoader = Store.imageLoader,
+                            onError = {
+                                previewFailed = true
+                                Store.tasks.revalidateInboxPreview(item.id)
+                            },
+                            modifier = Modifier.fillMaxSize())
+                    } else {
+                        Text("▦", modifier = Modifier.align(Alignment.Center),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 20.sp)
+                    }
+                    if (item.mediaCount > 1) {
+                        Text("×${item.mediaCount}",
+                            modifier = Modifier.align(Alignment.TopStart).padding(5.dp)
+                                .background(Color.Black.copy(alpha = .55f), RoundedCornerShape(999.dp))
+                                .padding(horizontal = 5.dp, vertical = 2.dp),
+                            color = Color.White, fontSize = 9.sp)
+                    }
+                    if (item.kind == "video") {
+                        Box(Modifier.align(Alignment.BottomEnd).padding(5.dp).size(24.dp)
+                            .clip(CircleShape).background(Color.Black.copy(alpha = .65f)),
+                            contentAlignment = Alignment.Center) {
+                            Text("▶", color = Color.White, fontSize = 10.sp)
+                        }
+                    }
                 }
-                Spacer(Modifier.width(10.dp))
+                Spacer(Modifier.width(12.dp))
             }
-            // 左列：媒体预览图（Edqiu 链接卡主视觉：大圆角缩略 + 右下角头像气泡 + ×N 角标）
-            Box(Modifier.size(84.dp).clip(RoundedCornerShape(20.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant)) {
-                // 加载失败（URL 失效 / 超时 / 无网络）也要退回 ▦ 占位：
-                // 旧实现只在 previewUrl 为空时显示占位，加载失败会留下一个看不出所以然的空白方块
-                // 渲染期再过一次缩略归一：库里旧数据存的是原图 URL（name=orig，数 MB），
-                // 不归一的话经代理必然拉不动 → 预览空白；新入库的已在写入时归一。
-                val previewSrc = remember(item.previewUrl) { previewThumbUrl(item.previewUrl) }
-                var previewFailed by remember(item.previewUrl) { mutableStateOf(false) }
-                if (previewSrc.isNotBlank() && !previewFailed) {
-                    AsyncImage(
-                        model = previewSrc, contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        imageLoader = Store.imageLoader,
-                        onError = { previewFailed = true },
-                        modifier = Modifier.fillMaxSize())
-                } else {
-                    Text("▦", modifier = Modifier.align(Alignment.Center),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 20.sp)
-                }
-                if (item.mediaCount > 1)
-                    Text("×${item.mediaCount}",
-                        modifier = Modifier.align(Alignment.TopStart).padding(6.dp)
-                            .background(Color(0x8C000000), RoundedCornerShape(6.dp))
-                            .padding(horizontal = 4.dp, vertical = 1.dp),
-                        color = Color.White, fontSize = 9.sp)
-                // 头像气泡（白描边圆，Edqiu 同款位置：缩略图右下角）
-                Box(Modifier.align(Alignment.BottomEnd).padding(5.dp).size(24.dp)
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                    .border(1.5.dp, Color.White, CircleShape)) {
-                    if (item.avatarUrl.isNotBlank()) AsyncImage(
-                        model = item.avatarUrl, contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        imageLoader = Store.imageLoader, modifier = Modifier.fillMaxSize())
-                    else Text(item.handle.take(1).uppercase().ifBlank { "?" },
-                        modifier = Modifier.align(Alignment.Center),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                }
-            }
-            Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)
                 .then(if (selectMode) Modifier.clickable { onToggle() } else Modifier)) {
-                // 首行：作者名 + 状态胶囊（Edqiu 链接卡语言）
+                // 首行：作者 handle + 下载状态；多选时在左侧补平台、右侧补勾选状态。
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (item.name.isNotBlank()) item.name
-                        else if (item.handle.isNotBlank()) "@${item.handle}" else shortUrl(item.url),
+                    if (selectMode) {
+                        PlatBadge(item.platform)
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Text(if (item.handle.isNotBlank()) "@${item.handle}"
+                        else if (item.name.isNotBlank()) item.name else shortUrl(item.url),
                         fontSize = 14.sp, fontWeight = FontWeight.Bold, color = eq().text,
                         maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                     Spacer(Modifier.width(6.dp))
-                    Box(Modifier.background(inboxStatusColor(item.status).copy(alpha = 0.14f),
-                            RoundedCornerShape(100.dp))
-                        .padding(horizontal = 9.dp, vertical = 3.dp)) {
-                        Text(inboxStatusText(item.status),
-                            color = inboxStatusColor(item.status),
-                            fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                    StatusPill(inboxStatusText(item.status), inboxStatusColor(item.status))
+                    if (selectMode) {
+                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            Modifier.size(18.dp).clip(RoundedCornerShape(5.dp))
+                                .then(if (selected) Modifier.background(eq().primary)
+                                    else Modifier.border(1.5.dp, eq().line, RoundedCornerShape(5.dp)))
+                                .clickable { onToggle() },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (selected) Text("✓", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    } else if (showMinimalSourceAction) {
+                        Text("原帖", color = eq().faint, fontSize = 12.sp,
+                            modifier = Modifier.padding(start = 4.dp).clickable { Store.openUrl(item.url) })
                     }
                 }
-                // 次行：平台徽章 + @handle + 捕获时间
+                if (item.text.isNotBlank()) {
+                    Text(item.text, fontSize = 13.sp, lineHeight = 18.sp,
+                        color = eq().text2, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 3.dp))
+                }
                 Row(verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.padding(top = 3.dp)) {
-                    PlatBadge(item.platform)
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (item.handle.isNotBlank()) "@${item.handle}" else shortUrl(item.url),
-                        fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = InfoColor,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Spacer(Modifier.width(8.dp))
-                    Text(fmtIso(item.capturedAt), fontSize = 10.sp, color = eq().faint,
-                        modifier = Modifier.weight(1f), textAlign = TextAlign.End)
+                    Text("${platName(item.platform)} · " +
+                        (if (item.kind == "video") "${item.mediaCount.coerceAtLeast(1)} 段视频" else "${item.mediaCount.coerceAtLeast(1)} 张照片") +
+                        " · ${fmtIso(item.capturedAt)}",
+                        fontSize = 11.sp, color = eq().faint, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 }
-                if (item.text.isNotBlank()) {
-                    Text(item.text, fontSize = 11.sp, lineHeight = 15.sp,
-                        color = eq().text2,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(top = 4.dp))
+                if (item.status == "downloading" && taskProgress != null) {
+                    val t = taskProgress
+                    val pct = if (t.totalFiles > 0) ((t.doneFiles + t.skipped).toFloat() / t.totalFiles).coerceIn(0f, 1f) else 0.04f
+                    Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("${t.doneFiles} / ${t.totalFiles} 个文件 · ${fmtBytes(t.bytes)}",
+                            fontSize = 11.sp, color = eq().faint, modifier = Modifier.weight(1f))
+                        Text("${(pct * 100).toInt()}%", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = eq().text2)
+                    }
+                    CouiProgress(pct, modifier = Modifier.fillMaxWidth().height(4.dp), color = OkColor)
                 }
                 if (item.error.isNotBlank()) {
                     Text(item.error,
@@ -524,19 +578,19 @@ private fun InboxCard(
                         maxLines = 2, overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(top = 2.dp))
                 }
-                if (!selectMode) Row(modifier = Modifier.padding(top = 2.dp)) {
+                if (!selectMode && showActions) Row(modifier = Modifier.padding(top = 2.dp)) {
                     if (item.status == "captured" || item.status == "failed") {
-                        TextButton(onClick = {
+                        CouiTextButton(onClick = {
                             scope.launch(Dispatchers.IO) { Store.tasks.downloadInbox(listOf(item.id)) }
                         }, contentPadding = PaddingValues(horizontal = 6.dp)) {
                             Text(if (item.status == "failed") "重试" else "下载",
-                                color = eq().primary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                color = eq().primaryContrast, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                         }
                     }
-                    TextButton(onClick = { Store.openUrl(item.url) },
+                    CouiTextButton(onClick = { Store.openUrl(item.url) },
                         contentPadding = PaddingValues(horizontal = 6.dp)) {
                         Text("↗ 原帖", fontSize = 12.sp, color = eq().text2) }
-                    TextButton(onClick = {
+                    CouiTextButton(onClick = {
                         scope.launch(Dispatchers.IO) { Store.tasks.removeInbox(item.id) }
                     }, contentPadding = PaddingValues(horizontal = 6.dp)) {
                         Text("移除", fontSize = 12.sp, color = eq().faint) }
@@ -547,47 +601,52 @@ private fun InboxCard(
 }
 
 @Composable
-private fun TaskCard(t: TaskItem) {
-    GlassCard(topStripe = statusColor(t.status)) {
-        Column(Modifier.padding(12.dp)) {
+private fun TaskCard(t: TaskItem, inboxMeta: InboxItem? = null) {
+    CouiCard(shape = RoundedCornerShape(14.dp)) {
+        Column(Modifier.padding(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 PlatBadge(t.platform)
                 Spacer(Modifier.width(8.dp))
-                Text(shortUrl(t.url), style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                Text(inboxMeta?.handle?.takeIf { it.isNotBlank() }?.let { "@$it" } ?: shortUrl(t.url),
+                    color = eq().text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(6.dp))
                 StatusPill(statusText(t.status), statusColor(t.status))
             }
-            Spacer(Modifier.height(8.dp))
+            Text(inboxMeta?.text?.takeIf { it.isNotBlank() } ?: shortUrl(t.url),
+                modifier = Modifier.padding(top = 8.dp), color = eq().text2,
+                fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1,
+                overflow = TextOverflow.Ellipsis)
+            Text("${platName(t.platform)} · ${if (t.totalFiles > 0) t.totalFiles else "?"} 个文件",
+                modifier = Modifier.padding(top = 2.dp), color = eq().faint, fontSize = 12.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
             val pct = if (t.totalFiles > 0)
                 ((t.doneFiles + t.skipped).toFloat() / t.totalFiles).coerceIn(0f, 1f)
             else if (t.status == "running") 0.04f else 0f
-            IosProgress(pct)
-            Spacer(Modifier.height(6.dp))
-            Text(
-                buildString {
-                    append("${t.doneFiles}/${if (t.totalFiles > 0) t.totalFiles else "?"} 个文件")
-                    if (t.skipped > 0) append(" · 跳过重复 ${t.skipped}")
-                    if (t.bytes > 0) append(" · ${fmtBytes(t.bytes)}")
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            if (t.error.isNotBlank()) {
-                Text(t.error, color = ErrColor, style = MaterialTheme.typography.labelSmall)
-            } else if (t.message.isNotBlank()) {
-                Text(t.message, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.labelSmall)
+            Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("${t.doneFiles} / ${if (t.totalFiles > 0) t.totalFiles else "?"} 个文件 · ${fmtBytes(t.bytes)}",
+                    color = eq().faint, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                Text("${(pct * 100).toInt()}%", color = eq().text2,
+                    fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
             }
-            Spacer(Modifier.height(4.dp))
-            Row {
+            CouiProgress(pct, modifier = Modifier.fillMaxWidth().height(4.dp), color = OkColor)
+            if (t.error.isNotBlank()) Text(t.error, color = ErrColor,
+                style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 4.dp))
+            if (t.message.isNotBlank()) Text(t.message, color = eq().faint,
+                style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 4.dp))
+            Spacer(Modifier.height(8.dp))
+            Box(Modifier.fillMaxWidth().height(1.dp).background(eq().line))
+            Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                CouiTextButton(onClick = { Store.openUrl(t.url) }, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                    Text("原帖", color = eq().text2, fontSize = 12.sp)
+                }
+                Spacer(Modifier.weight(1f))
                 if (t.status == "queued" || t.status == "running")
-                    TextButton(onClick = { Store.tasks.cancel(t.id) }) { Text("取消") }
+                    CouiTextButton(onClick = { Store.tasks.cancel(t.id) }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("取消") }
                 if (t.status == "error" || t.status == "partial" || t.status == "canceled" || t.status == "done")
-                    TextButton(onClick = { Store.tasks.retry(t.id) }) { Text("重试") }
-                TextButton(onClick = { Store.openUrl(t.url) }) { Text("↗ 原帖") }
-                TextButton(onClick = { Store.tasks.delete(t.id) }) { Text("删除", color = ErrColor) }
+                    CouiTextButton(onClick = { Store.tasks.retry(t.id) }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("重试") }
+                if (t.status == "error" || t.status == "partial" || t.status == "canceled" || t.status == "done")
+                    CouiTextButton(onClick = { Store.tasks.delete(t.id) }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("删除") }
             }
         }
     }
@@ -595,7 +654,7 @@ private fun TaskCard(t: TaskItem) {
 
 @Composable
 private fun TaskRow(t: TaskItem) {
-    GlassCard {
+    CouiCard {
         Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
             StatusPill(statusText(t.status), statusColor(t.status))
             Spacer(Modifier.width(8.dp))
@@ -610,12 +669,12 @@ private fun TaskRow(t: TaskItem) {
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Spacer(Modifier.width(6.dp))
-            TextButton(onClick = { Store.openUrl(t.url) },
+            CouiTextButton(onClick = { Store.openUrl(t.url) },
                 contentPadding = PaddingValues(4.dp)) { Text("↗") }
             if (t.status == "error" || t.status == "done" || t.status == "partial" || t.status == "canceled")
-                TextButton(onClick = { Store.tasks.retry(t.id) },
+                CouiTextButton(onClick = { Store.tasks.retry(t.id) },
                     contentPadding = PaddingValues(4.dp)) { Text("↻") }
-            TextButton(onClick = { Store.tasks.delete(t.id) },
+            CouiTextButton(onClick = { Store.tasks.delete(t.id) },
                 contentPadding = PaddingValues(4.dp)) { Text("🗑") }
         }
     }

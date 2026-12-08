@@ -1,15 +1,20 @@
 package com.ep.donwnloader
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.Request
 import java.io.File
+import java.io.IOException
 
 /** 收件箱捕获结果：新增数 / 重复数 / 新增条目 id（数据类以便按需解构）。 */
-data class CaptureResult(val added: Int, val dup: Int, val newIds: List<Long>)
+data class CaptureResult(val added: Int, val dup: Int, val newIds: List<Long>, val omitted: Int = 0)
 
 /** 任务完成脉冲：有新素材入库时置值，驱动下载页「查看素材」跳转胶囊。 */
 data class DonePulse(val taskId: Long, val doneFiles: Int)
@@ -20,7 +25,18 @@ class DestBusyException(msg: String) : Exception(msg)
 /** 下载任务引擎：收件箱捕获 + 队列 + 路由回退 + 去重入库。 */
 class TaskManager {
     val tasks = MutableStateFlow<List<TaskItem>>(emptyList())
+    var taskStatusCounts by androidx.compose.runtime.mutableStateOf<Map<String, Int>>(emptyMap())
+        private set
+    var tasksHasMore by androidx.compose.runtime.mutableStateOf(false)
+        private set
+    private var taskLimit = 80
+    private var lastTaskCountRefreshMs = 0L
     val inbox = MutableStateFlow<List<InboxItem>>(emptyList())
+    var inboxStatusCounts by androidx.compose.runtime.mutableStateOf<Map<String, Int>>(emptyMap())
+        private set
+    var inboxHasMore by androidx.compose.runtime.mutableStateOf(false)
+        private set
+    private var inboxLimit = 300
     val toast = MutableStateFlow<String?>(null)
     val donePulse = MutableStateFlow<DonePulse?>(null)
     /** 值得上灵动岛（长下载）的任务 id 集合：含视频 或 文件数 ≥ 2。
@@ -28,16 +44,28 @@ class TaskManager {
     val heavyTasks = MutableStateFlow<Set<Long>>(emptySet())
 
     private val queue = Channel<Long>(Channel.UNLIMITED)
+    private val downloadAllRunning = java.util.concurrent.atomic.AtomicBoolean(false)
     private val cancelFlags = java.util.concurrent.ConcurrentHashMap<Long, Boolean>()
+    private val activeCalls = java.util.concurrent.ConcurrentHashMap<Long, Call>()
+    private val activeRuns = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
+    private val deletionRequested = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
     private val fails = java.util.concurrent.ConcurrentHashMap<Long, Int>()
+    private val taskLifecycleLocks = Array(64) { Any() }
+    private val taskAdmissionLock = Any()
+    private val mediaLocks = Array(64) { Mutex() }
+
+    private fun taskLifecycleLock(id: Long): Any =
+        taskLifecycleLocks[((id xor (id ushr 32)).toInt() and (taskLifecycleLocks.size - 1))]
+
+    private fun mediaLock(postRowId: Long, mediaIndex: Int): Mutex {
+        val hash = postRowId.hashCode() * 31 + mediaIndex
+        return mediaLocks[(hash and Int.MAX_VALUE) % mediaLocks.size]
+    }
 
     fun start() {
+        // 使用事务恢复任务与收件箱状态；旧的 queued 任务也不能在重启后误继续执行。
+        Store.db.recoverInterruptedTasks()
         repeat(2) { Store.scope.launch(Dispatchers.IO) { worker() } }
-        // 上次中断的任务标记失败
-        Store.db.runningTaskIds().forEach {
-            Store.db.updateTask(it, "status" to "error", "error" to "应用重启，任务中断",
-                "finished_at" to nowIso())
-        }
         refresh()
         refreshInbox()
         // 视频封面补齐：历史视频缺 thumb_path 的批量补生成（fd 抽帧，成功回写 DB）
@@ -53,11 +81,33 @@ class TaskManager {
     }
 
     fun refresh() {
-        tasks.value = Store.db.listTasks()
+        tasks.value = Store.db.listTasks(limit = taskLimit)
+        val now = System.currentTimeMillis()
+        if (taskStatusCounts.isEmpty() || now - lastTaskCountRefreshMs >= 1_500L) {
+            taskStatusCounts = Store.db.taskStatusCounts()
+            lastTaskCountRefreshMs = now
+        }
+        // Avoid running the grouped count query on every per-file progress refresh.
+        tasksHasMore = tasks.value.size == taskLimit || taskStatusCounts.values.sum() > tasks.value.size
+    }
+
+    fun loadMoreTasks() {
+        if (!tasksHasMore) return
+        taskLimit += 80
+        refresh()
     }
 
     fun refreshInbox() {
-        inbox.value = Store.db.listInbox()
+        inbox.value = Store.db.listInbox(limit = inboxLimit)
+        inboxHasMore = Store.db.inboxCount() > inbox.value.size
+        inboxStatusCounts = listOf("captured", "downloading", "downloaded", "failed")
+            .associateWith { Store.db.inboxCount(it) }
+    }
+
+    fun loadMoreInbox() {
+        if (!inboxHasMore) return
+        inboxLimit += 300
+        refreshInbox()
     }
 
     // ---------- 收件箱：捕获 → 元数据 → 批量下载 ----------
@@ -67,39 +117,55 @@ class TaskManager {
         var added = 0
         var dup = 0
         val newIds = mutableListOf<Long>()
-        for (u in urls) {
-            val url = u.trim()
+        val candidates = urls.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val selected = candidates.take(MAX_SHARE_LINKS)
+        val omitted = (candidates.size - selected.size).coerceAtLeast(0)
+        for (url in selected) {
             if (url.isEmpty()) continue
             val det = Extractors.detect(url) ?: continue
-            val existing = Store.db.inboxUrlExists(url)
-            if (existing) { dup++; continue }
-            val id = Store.db.captureInbox(url, det.platform, det.kind)
+            val canonicalUrl = det.canonical
+            if (!Store.db.inboxUrlExists(canonicalUrl) && Store.db.inboxCount() >= MAX_INBOX_ITEMS) {
+                toast.value = "收件箱已达到 $MAX_INBOX_ITEMS 条上限，请清理后再添加"
+                break
+            }
+            val id = Store.db.captureInboxIfAbsent(canonicalUrl, det.platform, det.kind)
+            if (id == null) { dup++; continue }
             newIds.add(id)
             added++
-            Store.scope.launch(Dispatchers.IO) { fetchMeta(id, url) }
+            Store.scope.launch(Dispatchers.IO) { fetchMeta(id, canonicalUrl) }
         }
         refreshInbox()
-        return CaptureResult(added, dup, newIds)
+        return CaptureResult(added, dup, newIds, omitted)
     }
 
     /** 系统分享入口：X / Instagram / Bluesky 分享过来的文本 → 提取链接 → 捕获（可自动下载）。 */
-    fun handleSharePayload(texts: List<String>) {
-        val links = texts.flatMap { ShareIn.extractLinks(it) }.distinct()
-        if (links.isEmpty()) {
-            // 没有可识别链接：退回旧行为，把文本填进下载页输入框由用户处理
-            texts.firstOrNull { it.isNotBlank() }?.let { Store.pendingShare = it }
-            return
+    suspend fun handleSharePayload(texts: List<String>, extractedLinks: List<String>? = null): Boolean {
+        val links = extractedLinks ?: run {
+            val found = mutableListOf<String>()
+            for (text in texts.take(50)) {
+                found.addAll(ShareIn.extractLinks(text))
+                if (found.size >= 20) break
+            }
+            found
         }
-        val r = capture(links)
+        val uniqueLinks = links.distinct().take(20)
+        if (uniqueLinks.isEmpty()) {
+            // 没有可识别链接：退回旧行为，把文本填进下载页输入框由用户处理。
+            texts.firstOrNull { it.isNotBlank() }?.let { Store.pendingShare = it }
+            return false
+        }
+        val r = capture(uniqueLinks)
         val auto = Store.prefs.shareAutoDownload
         if (auto && r.newIds.isNotEmpty()) downloadInbox(r.newIds)
         val dupNote = if (r.dup > 0) "，${r.dup} 条重复跳过" else ""
+        val limitNote = if (r.omitted > 0) "，另有 ${r.omitted} 条超出单批次上限" else ""
         toast.value = when {
-            r.added == 0 && r.dup > 0 -> "分享的链接已在收件箱" + if (auto) "" else "，可点「下载」"
-            r.added > 0 && auto -> "已接收分享：${r.added} 条开始下载$dupNote"
-            r.added > 0 -> "已捕获 ${r.added} 条到收件箱$dupNote"
+            r.added == 0 && r.dup > 0 -> "分享的链接已在收件箱" + (if (auto) "" else "，可点「下载」") + limitNote
+            r.added > 0 && auto -> "已接收分享：${r.added} 条开始下载$dupNote$limitNote"
+            r.added > 0 -> "已捕获 ${r.added} 条到收件箱$dupNote$limitNote"
             else -> null
         }
+        return true
     }
 
     /** 尽力拉取作者/文案等元数据（失败保持 captured，不阻塞）。 */
@@ -112,16 +178,17 @@ class TaskManager {
             if (plan.posts.isEmpty()) {
                 YtDlp.fallbackPlan(url)?.takeIf { it.posts.isNotEmpty() }?.let { plan = it }
             }
-            val first = plan.posts.firstOrNull()
+            val first = plan.posts.firstOrNull() ?: return
+            if (plan.error != null) return
             // 收件箱预览图：优先照片，视频取封面缩图（无缩图则留空显示占位）
-            val m0 = first?.media?.firstOrNull { it.type == "photo" } ?: first?.media?.firstOrNull()
+            val m0 = first.media.firstOrNull { it.type == "photo" } ?: first.media.firstOrNull()
             val preview = previewThumbUrl(m0?.let {
                 if (it.type == "photo") it.thumbUrl.ifBlank { it.url } else it.thumbUrl
             } ?: "")
             Store.db.updateInboxMeta(
                 id, plan.platform, plan.kind,
-                first?.author?.handle ?: "", first?.author?.name ?: "",
-                first?.author?.avatarUrl ?: "", first?.text ?: "",
+                first.author.handle, first.author.name,
+                first.author.avatarUrl, first.text,
                 plan.posts.sumOf { it.media.size }, preview)
             refreshInbox()
         } catch (t: Exception) {
@@ -131,6 +198,7 @@ class TaskManager {
 
     /** 本进程内已补拉过预览的收件箱 id（避免永久失败的条目每次进页都重试）。 */
     private val inboxMetaRetried = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
+    private val inboxPreviewRetried = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
 
     /**
      * 收件箱预览补齐（进下载页时调用，幂等）：对预览为空且非下载中的条目重拉一次元数据。
@@ -146,21 +214,90 @@ class TaskManager {
         targets.forEach { item -> Store.scope.launch(Dispatchers.IO) { fetchMeta(item.id, item.url) } }
     }
 
-    /** 批量下载收件箱项。 */
-    fun downloadInbox(ids: List<Long>) {
-        var started = 0
-        for (id in ids.distinct()) {
-            val item = Store.db.inboxItem(id) ?: continue
-            if (item.status == "downloading") continue
-            val tid = Store.db.insertTask(item.url, item.platform, item.kind)
-            Store.db.updateInboxStatus(id, "downloading", "", tid)
-            cancelFlags[tid] = false
-            queue.trySend(tid)
-            started++
+    /** 收件箱预览加载失败后的重取（UI onError 触发，每进程每条目一次）：
+     *  原帖仍在线时平台会返回新的 CDN 链接（旧链接可能过期/被限流），重取后预览自动恢复；
+     *  原帖已删除则 fetchMeta 拿不到媒体，预览保持原状，UI 退回 ▦ 占位。 */
+    fun revalidateInboxPreview(id: Long) {
+        if (!inboxPreviewRetried.add(id)) return
+        val item = Store.db.inboxItem(id) ?: return
+        Store.scope.launch(Dispatchers.IO) { fetchMeta(item.id, item.url) }
+    }
+
+    /** 全库下载待处理收件箱项；超过并发准入上限时等待槽位释放后继续分批提交。 */
+    fun downloadAllPendingInbox() {
+        if (!downloadAllRunning.compareAndSet(false, true)) {
+            toast.value = "正在提交全部待下载链接"
+            return
         }
-        if (started > 0) ensureDownloadService(Store.appContext)
+        Store.scope.launch(Dispatchers.IO) {
+            try {
+                var remaining = Store.db.listInboxIds(listOf("captured", "failed"))
+                if (remaining.isEmpty()) {
+                    toast.value = "没有待下载或失败的链接"
+                    return@launch
+                }
+                val originalCount = remaining.size
+                var startedTotal = 0
+                var stalledBatches = 0
+                while (remaining.isNotEmpty()) {
+                    // Drop entries removed or processed elsewhere while this background batch was waiting.
+                    remaining = remaining.filter { id ->
+                        Store.db.inboxItem(id)?.status in setOf("captured", "failed")
+                    }
+                    if (remaining.isEmpty()) break
+                    val available = (MAX_ACTIVE_TASKS - Store.db.activeTaskCount()).coerceAtLeast(0)
+                    if (available == 0) {
+                        kotlinx.coroutines.delay(1_000)
+                        continue
+                    }
+                    val batch = remaining.take(available)
+                    val started = downloadInbox(batch, notifyQueueFull = false)
+                    if (started.isEmpty()) {
+                        stalledBatches++
+                        if (stalledBatches >= 5) break
+                        kotlinx.coroutines.delay(1_000)
+                    } else {
+                        stalledBatches = 0
+                        val startedSet = started.toHashSet()
+                        remaining = remaining.filterNot { it in startedSet }
+                        startedTotal += started.size
+                    }
+                }
+                if (remaining.isNotEmpty()) {
+                    val message = "任务暂时无法全部提交：已加入 $startedTotal 项，剩余 ${remaining.size} 项仍在收件箱"
+                    toast.value = message
+                } else if (startedTotal > 0) toast.value = "已加入下载队列 $startedTotal 项"
+                else toast.value = if (originalCount > 0) "待下载链接已被其他操作处理" else "没有待下载链接"
+            } finally {
+                downloadAllRunning.set(false)
+            }
+        }
+    }
+
+    /** 批量下载收件箱项，返回本次实际加入任务队列的 Inbox ID。 */
+    fun downloadInbox(ids: List<Long>, notifyQueueFull: Boolean = true): List<Long> {
+        var started = 0
+        val startedIds = mutableListOf<Long>()
+        var queueFull = false
+        synchronized(taskAdmissionLock) {
+            for (id in ids.distinct()) {
+                if (Store.db.activeTaskCount() >= MAX_ACTIVE_TASKS) { queueFull = true; break }
+                val item = Store.db.inboxItem(id) ?: continue
+                if (item.status == "downloading") continue
+                val tid = Store.db.insertTask(item.url, item.platform, item.kind)
+                if (tid <= 0L) continue
+                Store.db.updateInboxStatus(id, "downloading", "", tid)
+                cancelFlags[tid] = false
+                queue.trySend(tid)
+                started++
+                startedIds.add(id)
+            }
+        }
         refreshInbox()
         refresh()
+        if (queueFull && notifyQueueFull) toast.value = "任务队列已满：本次已加入 $started 项（最多 $MAX_ACTIVE_TASKS 个活动任务），其余仍在收件箱，可稍后继续"
+        if (started > 0) ensureDownloadService(Store.appContext)
+        return startedIds
     }
 
     fun removeInbox(id: Long) {
@@ -170,82 +307,166 @@ class TaskManager {
 
     /** 旧接口保留：直接批量创建任务（重试等内部使用 inbox 无关路径）。 */
     fun enqueue(url: String, platform: String, kind: String): Long {
-        val id = Store.db.insertTask(url, platform, kind)
+        val id = synchronized(taskAdmissionLock) {
+            if (Store.db.activeTaskCount() >= MAX_ACTIVE_TASKS) null
+            else Store.db.insertTask(url, platform, kind)
+        }
+        if (id == null || id <= 0L) {
+            toast.value = "任务队列已满（最多 $MAX_ACTIVE_TASKS 个），请稍后继续"
+            return -1L
+        }
         cancelFlags[id] = false
         queue.trySend(id)
-        ensureDownloadService(Store.appContext)
         refresh()
+        ensureDownloadService(Store.appContext)
         return id
     }
 
     // ---------- 任务 ----------
 
     fun cancel(id: Long) {
-        val t = Store.db.getTask(id) ?: return
-        when (t.status) {
-            "queued" -> {
-                Store.db.updateTask(id, "status" to "canceled", "finished_at" to nowIso())
-                cancelFlags[id] = true
+        synchronized(taskLifecycleLock(id)) {
+            val task = Store.db.getTask(id) ?: return
+            when (task.status) {
+                "queued" -> {
+                    if (Store.db.cancelQueuedTask(id)) {
+                        cancelFlags.remove(id)
+                    } else {
+                        // Worker may have claimed the row after the initial read.
+                        Store.db.getTask(id)?.let { latest ->
+                            if (latest.status == "running" || latest.status == "canceling")
+                                requestRunningCancelLocked(id, latest.status)
+                        }
+                    }
+                }
+                "running", "canceling" -> requestRunningCancelLocked(id, task.status)
             }
-            "running" -> cancelFlags[id] = true
         }
         refresh()
+        refreshInbox()
+    }
+
+    private fun requestRunningCancelLocked(id: Long, status: String) {
+        if (status == "running") Store.db.markTaskCanceling(id)
+        cancelFlags[id] = true
+        activeCalls[id]?.cancel()
+    }
+
+    /** System-imposed dataSync FGS timeout: cooperatively cancel all queued/running requests. */
+    fun cancelActiveTasksForServiceTimeout() {
+        Store.db.runningTaskIds().forEach { cancel(it) }
+        refresh()
+        refreshInbox()
     }
 
     fun retry(id: Long) {
-        val t = Store.db.getTask(id) ?: return
-        // partial（部分完成）必须可重试：失败文件要能补下。
-        // 此前遗漏该状态，而 TaskCard 对 partial 明确渲染了「重试」按钮 → 点了静默无反应。
-        if (t.status !in listOf("error", "done", "partial", "canceled")) return
-        Store.db.updateTask(id, "status" to "queued", "error" to "", "message" to "",
-            "total_files" to 0, "done_files" to 0, "skipped" to 0, "bytes" to 0,
-            "finished_at" to "")
-        cancelFlags[id] = false
-        queue.trySend(id)
-        ensureDownloadService(Store.appContext)
+        var queued = false
+        var queueFull = false
+        synchronized(taskLifecycleLock(id)) {
+            val task = Store.db.getTask(id) ?: return
+            if (activeRuns.contains(id) || deletionRequested.contains(id)) return
+            // partial（部分完成）必须可重试：失败文件要能补下。
+            if (task.status !in listOf("error", "done", "partial", "canceled")) return
+            synchronized(taskAdmissionLock) {
+                if (Store.db.activeTaskCount() >= MAX_ACTIVE_TASKS) {
+                    queueFull = true
+                    return@synchronized
+                }
+                Store.db.updateTask(id, "status" to "queued", "error" to "", "message" to "",
+                    "total_files" to 0, "done_files" to 0, "skipped" to 0, "bytes" to 0,
+                    "finished_at" to "")
+                cancelFlags[id] = false
+                Store.db.inboxByTask(id)?.let { Store.db.updateInboxStatus(it.id, "downloading", "", id) }
+                queue.trySend(id)
+                queued = true
+            }
+        }
         refresh()
+        refreshInbox()
+        if (queueFull) toast.value = "任务队列已满（最多 $MAX_ACTIVE_TASKS 个），请稍后继续"
+        if (queued) ensureDownloadService(Store.appContext)
     }
 
     fun delete(id: Long) {
-        cancel(id)
-        Store.db.softDeleteTaskMedia(id)
-        Store.db.deleteTask(id)
+        var deletedNow = false
+        synchronized(taskLifecycleLock(id)) {
+            val task = Store.db.getTask(id) ?: return
+            if (activeRuns.contains(id) || task.status == "running" || task.status == "canceling") {
+                // Keep the row until run() has committed its terminal outcome and inbox state.
+                deletionRequested.add(id)
+                if (task.status == "running") Store.db.markTaskCanceling(id)
+                cancelFlags[id] = true
+                activeCalls[id]?.cancel()
+            } else {
+                deletionRequested.remove(id)
+                cancelFlags.remove(id)
+                Store.db.deleteTaskAndMedia(id)
+                deletedNow = true
+            }
+        }
         refresh()
-        Store.mediaVersion++  // 素材库即时移除被级联软删的素材
+        refreshInbox()
+        if (deletedNow) Store.mediaVersion++
     }
 
     private suspend fun worker() {
         for (id in queue) {
-            val t = Store.db.getTask(id) ?: continue
-            if (t.status != "queued") continue
-            run(id, t.url)
+            val task = synchronized(taskLifecycleLock(id)) {
+                if (!Store.db.claimQueuedTask(id)) null
+                else {
+                    activeRuns.add(id)
+                    Store.db.getTask(id)
+                }
+            } ?: continue
+            run(id, task.url)
         }
     }
 
     private fun canceled(id: Long) = cancelFlags[id] == true
 
+    /** Final status update shares the lifecycle lock with cancel/delete and is conditional in Db. */
+    private fun finishTaskOutcome(id: Long, status: String, error: String, message: String): String? =
+        synchronized(taskLifecycleLock(id)) {
+            val current = Store.db.getTask(id) ?: return@synchronized null
+            if (canceled(id) || current.status == "canceling") {
+                Store.db.finishTask(id, "canceled", "", "")
+            } else if (!Store.db.finishTask(id, status, error, message)) {
+                val latest = Store.db.getTask(id)
+                if (canceled(id) || latest?.status == "canceling")
+                    Store.db.finishTask(id, "canceled", "", "")
+            }
+            Store.db.getTask(id)?.status
+        }
+
     private suspend fun run(id: Long, url: String) {
-        Store.db.updateTask(id, "status" to "running")
         fails[id] = 0
         refresh()
         try {
+            if (canceled(id)) throw InterruptedException()
             val route = Store.proxy.currentRoute()
             val alt = Store.proxy.alternateRoute()
             // 提取（主路由失败自动换备用）
-            val http = Http(route)
             var plan = withContext(Dispatchers.IO) {
-                try {
-                    Extractors.plan(url, http, Store.prefs.maxBskyPosts, Store.prefs.igCookie)
+                val primary = try {
+                    Extractors.plan(url, Http(route), Store.prefs.maxBskyPosts, Store.prefs.igCookie)
                 } catch (e: Exception) {
                     if (alt == null) throw e
-                    Extractors.plan(url, Http(alt), Store.prefs.maxBskyPosts, Store.prefs.igCookie)
+                    Plan("", "", error = e.message ?: "主路由提取失败")
                 }
+                if (primary.error != null && alt != null) {
+                    val backup = runCatching {
+                        Extractors.plan(url, Http(alt), Store.prefs.maxBskyPosts, Store.prefs.igCookie)
+                    }.getOrNull()
+                    if (backup != null && (backup.error == null || backup.posts.isNotEmpty())) backup else primary
+                } else primary
             }
+            if (canceled(id)) throw InterruptedException()
             // T8.8 降级：原生提取失败 → 内嵌 yt-dlp（X 受限内容/主页、Instagram）
             if (plan.error != null) {
                 Store.db.updateTask(id, "message" to "原生提取失败，改用内置 yt-dlp…")
                 refresh()
                 val fb = withContext(Dispatchers.IO) { YtDlp.fallbackPlan(url) }
+                if (canceled(id)) throw InterruptedException()
                 if (fb != null && fb.error == null && fb.posts.isNotEmpty()) {
                     plan = fb.copy(note = "内置 yt-dlp 提取")
                 } else {
@@ -265,48 +486,60 @@ class TaskManager {
                 if (canceled(id)) throw InterruptedException()
                 downloadPost(id, post, route, alt)
             }
-            val t = Store.db.getTask(id)!!
-            val f = fails[id] ?: 0
-            if (t.doneFiles > 0 || t.skipped > 0) {
-                var msg = "完成：下载 ${t.doneFiles} 个文件"
-                if (t.skipped > 0) msg += "，跳过重复 ${t.skipped}"
-                if (f > 0) msg += "，失败 $f"
-                if (t.message.isNotBlank()) msg += "（${t.message}）"
-                Store.db.updateTask(id, "status" to if (f > 0) "partial" else "done",
-                    "message" to msg, "finished_at" to nowIso())
-                if (t.doneFiles > 0) toast.value = "任务完成：${t.doneFiles} 个文件"
+            if (canceled(id) || Store.db.taskStatus(id) == "canceling") throw InterruptedException()
+            val task = Store.db.getTask(id) ?: return
+            val failed = fails[id] ?: 0
+            if (task.doneFiles > 0 || task.skipped > 0) {
+                var message = "完成：下载 ${task.doneFiles} 个文件"
+                if (task.skipped > 0) message += "，跳过重复 ${task.skipped}"
+                if (failed > 0) message += "，失败 $failed"
+                if (task.message.isNotBlank()) message += "（${task.message}）"
+                val finalStatus = finishTaskOutcome(id, if (failed > 0) "partial" else "done", "", message)
+                if (finalStatus in listOf("done", "partial") && task.doneFiles > 0)
+                    toast.value = "任务完成：${task.doneFiles} 个文件"
             } else {
-                Store.db.updateTask(id, "status" to "error",
-                    "error" to (if (f > 0) "$f 个文件下载失败" else t.message.ifBlank { "没有下载到任何媒体" }),
-                    "finished_at" to nowIso())
+                finishTaskOutcome(id, "error",
+                    if (failed > 0) "$failed 个文件下载失败" else task.message.ifBlank { "没有下载到任何媒体" },
+                    task.message)
             }
         } catch (e: InterruptedException) {
-            Store.db.updateTask(id, "status" to "canceled", "finished_at" to nowIso())
+            finishTaskOutcome(id, "canceled", "", "")
         } catch (e: Exception) {
-            Store.db.updateTask(id, "status" to "error",
-                "error" to (e.message ?: e.toString()), "finished_at" to nowIso())
+            val task = Store.db.getTask(id)
+            if (canceled(id) || task?.status == "canceling") {
+                finishTaskOutcome(id, "canceled", "", "")
+            } else {
+                finishTaskOutcome(id, "error", e.message ?: e.toString(), task?.message ?: "")
+            }
         } finally {
-            fails.remove(id)
-            cancelFlags.remove(id)
-            // 同步收件箱状态
-            Store.db.inboxByTask(id)?.let { item ->
-                val t2 = Store.db.getTask(id)
-                if (t2 != null) {
-                    val st = when (t2.status) {
-                        "done", "partial" -> "downloaded"
-                        "canceled" -> "captured"
-                        else -> "failed"
+            var deleted = false
+            synchronized(taskLifecycleLock(id)) {
+                val task = Store.db.getTask(id)
+                if (task != null) {
+                    Store.db.inboxByTask(id)?.let { item ->
+                        val inboxStatus = when (task.status) {
+                            "done", "partial" -> "downloaded"
+                            "canceled" -> "captured"
+                            else -> "failed"
+                        }
+                        val inboxError = if (inboxStatus == "captured") "" else task.error.ifBlank { task.message }
+                        Store.db.updateInboxStatus(item.id, inboxStatus, inboxError, id)
                     }
-                    Store.db.updateInboxStatus(item.id, st, t2.error.ifBlank { t2.message })
+                    runCatching { NotifyHub.onTaskFinished(Store.appContext, task) }
+                    if (task.doneFiles > 0) pulseDone(task)
                 }
+                if (deletionRequested.remove(id)) {
+                    Store.db.deleteTaskAndMedia(id)
+                    deleted = true
+                }
+                fails.remove(id)
+                cancelFlags.remove(id)
+                routeMemory.remove(id)
+                activeRuns.remove(id)
             }
             refresh()
             refreshInbox()
-            // 结果反馈：底部悬浮胶囊（授权时）/ 后台系统通知兜底；前台 toast 由状态流驱动
-            Store.db.getTask(id)?.let {
-                NotifyHub.onTaskFinished(Store.appContext, it)
-                if (it.doneFiles > 0) pulseDone(it)
-            }
+            if (deleted) Store.mediaVersion++
         }
     }
 
@@ -320,14 +553,8 @@ class TaskManager {
     }
 
     /**
-     * 下载入库主链路（2026-09-10 双重验证改造）：
-     * ① DB 行在 + 文件在 + 未删      → 真已下载，skip；
-     * ② DB 行在 + 文件在 + 回收站    → 自动恢复（重下意图优先），按既有排序规则归位；
-     * ③ DB 行在 + 文件丢失          → 伪下载：重下并复用该行（更新 file_path/size/hash/下载时间）；
-     * ④ 全新条目：下载后算内容 hash 再过一道闸——
-     *    命中 active 他帖（IG p/reel 裂帖等）→ 丢弃新文件不重复入库；
-     *    命中回收站条目 → 恢复该条目并用新文件顶替；
-     *    未命中 → 正常入库。
+     * 下载入库主链路。每个帖子/媒体索引从 mediaCheck 一直串行到 hash 与 DB 提交，
+     * 防止同一 post/index 被并发任务重复下载或竞态删除。
      */
     private suspend fun downloadPost(id: Long, post: PostMeta, route: String?, alt: String?) {
         val authorId = Store.db.upsertAuthor(
@@ -335,99 +562,207 @@ class TaskManager {
             post.author.avatarUrl, post.author.profileUrl, post.author.uid)
         val prow = Store.db.upsertPost(
             post.platform, post.postId, post.postUrl, authorId, post.createdAt, post.text)
+        // Legacy post-level marker remains for compatibility with older migrations/data.
         Store.db.attachPostToTask(prow, id)
-        var bytes = 0L
-        for (m in post.media) {
-            if (canceled(id)) throw InterruptedException()
-
-            // ---- 既有行判定（DB + 文件双验证；外部共享路径走 root stat，不误判丢失） ----
-            val hit = Store.db.mediaCheck(prow, m.index)
-            if (hit != null) {
-                val fileOk = hit.filePath.isNotBlank() &&
-                    ContentAccess.existsRemote(hit.filePath)
-                if (hit.deleted && fileOk) {
-                    // 回收站已有 → 识别到即恢复，文件本体还在不必重下
-                    Store.db.restoreMedia(hit.rowId)
-                    Store.mediaVersion++  // 恢复入库 → 素材库即时刷新
-                    bump(id, done = 1)
-                    refresh()
-                    continue
-                }
-                if (!hit.deleted && fileOk) {
-                    bump(id, skipped = 1); continue
-                }
-                // DB 在文件丢（无论是否在回收站）→ 重下复用该行；
-                // 旧路径是外部共享目录（属主已删）时必须落回本 App 自有目录，绝不写属主目录
-                val destPath = if (hit.filePath.isBlank() || ContentAccess.isForeign(hit.filePath))
-                    destFile(post, m).absolutePath else hit.filePath
-                val dest = File(destPath)
-                try {
-                    bytes = downloadFile(id, m.url, dest, route, alt)
-                } catch (e: Exception) {
-                    if (e is DestBusyException) { bump(id, skipped = 1); continue }
-                    fails[id] = (fails[id] ?: 0) + 1
-                    dest.delete()
-                    bump(id)
-                    continue
-                }
-                val thumb = if (m.type == "video") makeVideoThumb(dest) else ""
-                Store.db.updateMediaRow(hit.rowId, dest.absolutePath, bytes, thumb, fileHash(dest))
-                if (hit.deleted) Store.db.restoreMedia(hit.rowId)
-                bump(id, done = 1)
-                Store.mediaVersion++
-                refresh()
-                continue
-            }
-
-            // ---- 全新条目 ----
-            val dest = destFile(post, m)
+        for (media in post.media) {
+            val mutex = mediaLock(prow, media.index)
+            mutex.lock()
             try {
-                bytes = downloadFile(id, m.url, dest, route, alt)
-            } catch (e: Exception) {
-                if (e is DestBusyException) { bump(id, skipped = 1); continue }
-                fails[id] = (fails[id] ?: 0) + 1
-                dest.delete()
-                bump(id)
-                continue
+                if (canceled(id)) throw InterruptedException()
+                processMedia(id, prow, post, media, route, alt)
+            } finally {
+                mutex.unlock()
             }
-            val thumb = if (m.type == "video") makeVideoThumb(dest) else ""
-            val hash = fileHash(dest)
-            // ---- hash 闸门：同内容归并（IG p/reel 裂帖 / 同文件不同链接形态） ----
-            val dup = Store.db.findByHash(hash)
-            if (dup != null) {
-                if (dup.third) {
-                    // 命中回收站条目 → 恢复 + 新文件顶替（旧文件可能已损坏/丢失）
-                    Store.db.restoreMedia(dup.first)
-                    Store.db.updateMediaRow(dup.first, dest.absolutePath, bytes, thumb, hash)
-                    Store.mediaVersion++
-                    bump(id, done = 1)
-                } else {
-                    // active 重复（同帖防御 / 他帖裂帖）→ 不重复入库
-                    dest.delete()
-                    bump(id, skipped = 1)
-                }
-                refresh()
-                continue
-            }
-            val ok = Store.db.addMedia(prow, m.index, m.type, dest.absolutePath, m.ext,
-                bytes, m.width, m.height, m.url, thumb, hash)
-            if (!ok) {
-                dest.delete()
-                bump(id, skipped = 1)
-            } else {
-                bump(id, done = 1)
-                Store.mediaVersion++  // 新媒体入库 → 素材库即时刷新（无需切页重进）
-            }
-            refresh()
         }
     }
 
+    private suspend fun processMedia(
+        id: Long, postRowId: Long, post: PostMeta, media: MediaRef, route: String?, alt: String?,
+    ) {
+        // ---- 既有行判定（DB + 文件双验证；外部共享路径走 root stat，不误判丢失） ----
+        val hit = Store.db.mediaCheck(postRowId, media.index)
+        if (hit != null) {
+            val fileOk = hit.filePath.isNotBlank() && ContentAccess.existsRemote(hit.filePath)
+            if (hit.deleted && fileOk) {
+                // Restore the existing row without rewriting downloaded_at: this media was not re-downloaded.
+                if (canceled(id) || Store.db.taskStatus(id) == "canceling") throw InterruptedException()
+                if (!Store.db.restoreMedia(hit.rowId, taskId = id)) throw InterruptedException()
+                Store.mediaVersion++
+                bump(id, done = 1)
+                refresh()
+                return
+            }
+            if (!hit.deleted && fileOk) {
+                bump(id, skipped = 1)
+                return
+            }
+
+            // DB 行存在但文件丢失：复用该行；foreign path 改落本 App 目录，不写属主目录。
+            val destPath = if (hit.filePath.isBlank() || ContentAccess.isForeign(hit.filePath))
+                destFile(post, media).absolutePath else hit.filePath
+            val dest = File(destPath)
+            if (dest.absolutePath != hit.filePath && Store.db.diskPathRegistered(dest.absolutePath)) {
+                bump(id, skipped = 1)
+                return
+            }
+            if (!activeDestinations.add(dest.absolutePath)) {
+                bump(id, skipped = 1)
+                return
+            }
+            var thumb = ""
+            try {
+                val bytes = try {
+                    downloadFile(id, media.url, dest, route, alt)
+                } catch (e: InterruptedException) {
+                    safeDeleteDownloadedArtifacts(dest, thumb)
+                    throw e
+                } catch (e: DestBusyException) {
+                    bump(id, skipped = 1)
+                    return
+                } catch (e: Exception) {
+                    safeDeleteDownloadedArtifacts(dest, thumb)
+                    fails[id] = (fails[id] ?: 0) + 1
+                    bump(id)
+                    return
+                }
+                if (canceled(id) || Store.db.taskStatus(id) == "canceling") {
+                    safeDeleteDownloadedArtifacts(dest, thumb)
+                    throw InterruptedException()
+                }
+                thumb = if (media.type == "video") makeVideoThumb(dest) else ""
+                if (canceled(id) || Store.db.taskStatus(id) == "canceling") {
+                    safeDeleteDownloadedArtifacts(dest, thumb)
+                    throw InterruptedException()
+                }
+                val updated = Store.db.updateMediaRow(hit.rowId, dest.absolutePath, bytes, thumb,
+                    fileHash(dest), taskId = id, restore = hit.deleted)
+                if (!updated) {
+                    safeDeleteDownloadedArtifacts(dest, thumb)
+                    if (canceled(id) || Store.db.taskStatus(id) == "canceling") throw InterruptedException()
+                    fails[id] = (fails[id] ?: 0) + 1
+                    bump(id)
+                    return
+                }
+                bump(id, done = 1)
+                Store.mediaVersion++
+                refresh()
+            } finally {
+                activeDestinations.remove(dest.absolutePath)
+            }
+            return
+        }
+
+        // ---- 全新条目 ----
+        val dest = destFile(post, media)
+        if (Store.db.diskPathRegistered(dest.absolutePath)) {
+            bump(id, skipped = 1)
+            return
+        }
+        if (!activeDestinations.add(dest.absolutePath)) {
+            bump(id, skipped = 1)
+            return
+        }
+        var thumb = ""
+        try {
+            val bytes = try {
+                downloadFile(id, media.url, dest, route, alt)
+            } catch (e: InterruptedException) {
+                safeDeleteDownloadedArtifacts(dest, thumb)
+                throw e
+            } catch (e: DestBusyException) {
+                bump(id, skipped = 1)
+                return
+            } catch (e: Exception) {
+                safeDeleteDownloadedArtifacts(dest, thumb)
+                fails[id] = (fails[id] ?: 0) + 1
+                bump(id)
+                return
+            }
+            if (canceled(id) || Store.db.taskStatus(id) == "canceling") {
+                safeDeleteDownloadedArtifacts(dest, thumb)
+                throw InterruptedException()
+            }
+            thumb = if (media.type == "video") makeVideoThumb(dest) else ""
+            if (canceled(id) || Store.db.taskStatus(id) == "canceling") {
+                safeDeleteDownloadedArtifacts(dest, thumb)
+                throw InterruptedException()
+            }
+            val hash = fileHash(dest)
+            if (canceled(id) || Store.db.taskStatus(id) == "canceling") {
+                safeDeleteDownloadedArtifacts(dest, thumb)
+                throw InterruptedException()
+            }
+
+            // ---- hash 闸门：同内容归并（IG p/reel 裂帖 / 同文件不同链接形态） ----
+            val duplicate = Store.db.findByHash(hash)
+            if (duplicate != null) {
+                if (duplicate.deleted) {
+                    // 回收站命中：新文件顶替，并归属当前任务，便于任务删除时一致软删。
+                    val restored = Store.db.updateMediaRow(duplicate.id, dest.absolutePath,
+                        bytes, thumb, hash, taskId = id, restore = true)
+                    if (restored) {
+                        Store.mediaVersion++
+                        bump(id, done = 1)
+                    } else {
+                        safeDeleteDownloadedArtifacts(dest, thumb)
+                        if (canceled(id) || Store.db.taskStatus(id) == "canceling") throw InterruptedException()
+                        fails[id] = (fails[id] ?: 0) + 1
+                        bump(id)
+                    }
+                } else if (duplicate.filePath.isNotBlank() && ContentAccess.existsRemote(duplicate.filePath)) {
+                    // Active duplicate with an intact source row: keep it and discard only our unreferenced file.
+                    safeDeleteDownloadedArtifacts(dest, thumb)
+                    bump(id, skipped = 1)
+                } else {
+                    // A stale hash row points to a missing file; replace it instead of discarding the good download.
+                    val repaired = Store.db.updateMediaRow(duplicate.id, dest.absolutePath, bytes, thumb,
+                        hash, taskId = id, restore = false)
+                    if (repaired) {
+                        bump(id, done = 1)
+                        Store.mediaVersion++
+                    } else {
+                        safeDeleteDownloadedArtifacts(dest, thumb)
+                        fails[id] = (fails[id] ?: 0) + 1
+                        bump(id)
+                    }
+                }
+                refresh()
+                return
+            }
+            val inserted = Store.db.addMedia(postRowId, media.index, media.type, dest.absolutePath,
+                safeMediaExt(media), bytes, media.width, media.height, media.url, thumb, hash, taskId = id)
+            if (!inserted) {
+                safeDeleteDownloadedArtifacts(dest, thumb)
+                if (canceled(id) || Store.db.taskStatus(id) == "canceling") throw InterruptedException()
+                bump(id, skipped = 1)
+            } else {
+                bump(id, done = 1)
+                Store.mediaVersion++
+            }
+            refresh()
+        } finally {
+            activeDestinations.remove(dest.absolutePath)
+        }
+    }
+
+    /** 删除下载产物前检查 DB 的 file_path/thumb_path 引用，不能破坏其他媒体行。 */
+    private fun safeDeleteDownloadedArtifacts(dest: File, thumbPath: String = "") {
+        safeDeleteUnreferencedPath(dest.absolutePath)
+        if (thumbPath.isNotBlank() && thumbPath != dest.absolutePath)
+            safeDeleteUnreferencedPath(thumbPath)
+    }
+
+    private fun safeDeleteUnreferencedPath(path: String) {
+        if (path.isNotBlank() && !Store.db.diskPathRegistered(path)) File(path).delete()
+    }
+
     /** 文件内容 MD5（流式，下载完成后算一次；失败返回空串=放弃查重不阻塞入库）。 */
-    private fun fileHash(f: File): String = try {
+    private fun fileHash(f: File, isCancelled: () -> Boolean = { false }): String = try {
         val md = java.security.MessageDigest.getInstance("MD5")
         f.inputStream().use { ins ->
             val buf = ByteArray(1 shl 16)
             while (true) {
+                if (isCancelled()) return ""
                 val n = ins.read(buf)
                 if (n < 0) break
                 md.update(buf, 0, n)
@@ -446,7 +781,15 @@ class TaskManager {
             "bytes" to (t.bytes + bytes))
     }
 
+    private fun safeMediaExt(media: MediaRef): String {
+        val candidate = media.ext.trim().lowercase().removePrefix(".")
+        if (candidate in MEDIA_EXTS) return candidate
+        android.util.Log.w("TaskManager", "拒绝不安全/不支持的媒体扩展名：${media.ext.take(32)}")
+        return if (media.type == "video") "mp4" else "jpg"
+    }
+
     private fun destFile(post: PostMeta, m: MediaRef): File {
+        val ext = safeMediaExt(m)
         val stamp = post.createdAt.removeSuffix("Z")
             .replace("-", "").replace("T", "_").replace(":", "").ifBlank { nowIso() }
             .replace(Regex("[^0-9_]"), "")
@@ -454,7 +797,7 @@ class TaskManager {
         val safePid = post.postId.replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_")
         val dir = File(Store.appContext.getExternalFilesDir(null), "downloads/${post.platform}/$safeHandle")
         dir.mkdirs()
-        return File(dir, "${stamp}_${safePid}_${m.index}.${m.ext}")
+        return File(dir, "${stamp}_${safePid}_${m.index}.$ext")
     }
 
     /** 逐文件下载：每条路由试 2 次，主路由全失败再试备用；成功路由会被记住。 */
@@ -463,11 +806,14 @@ class TaskManager {
     ): Long = withContext(Dispatchers.IO) {
         dest.parentFile?.mkdirs()
         val tmp = File(dest.absolutePath + ".t${id}.part")  // 带 taskId，并发同 URL 互不踩踏
-        // 同一 dest 与 .part 同时未被占用才下载；否则本任务尚未落盘，抛互斥异常由上层只跳过不删文件
-        if (!activePaths.add(dest.absolutePath) || !activePaths.add(tmp.absolutePath))
+        // 同一 dest 与 .part 同时未被占用才下载；失败获取第二把锁时释放第一把。
+        if (!activePaths.add(dest.absolutePath))
             throw DestBusyException("同一文件正被其他任务下载，已跳过")
+        if (!activePaths.add(tmp.absolutePath)) {
+            activePaths.remove(dest.absolutePath)
+            throw DestBusyException("同一文件正被其他任务下载，已跳过")
+        }
         try {
-            // 成功过的路由优先尝试（本次会话内沿用）
             val mem = routeMemory[id]
             val attempts = buildList {
                 if (mem != null) add(mem)
@@ -477,45 +823,82 @@ class TaskManager {
             var last: Exception? = null
             for (r in attempts) {
                 for (tryI in 0 until 2) {
+                    if (canceled(id) || Thread.currentThread().isInterrupted) throw InterruptedException()
+                    var call: Call? = null
                     try {
                         val client = Net.client(r)
                         val req = Request.Builder().url(url).header("User-Agent", Http.UA).get().build()
-                        client.newCall(req).execute().use { resp ->
+                        val currentCall = client.newCall(req)
+                        call = currentCall
+                        activeCalls[id] = currentCall
+                        if (canceled(id) || Thread.currentThread().isInterrupted) {
+                            currentCall.cancel()
+                            throw InterruptedException()
+                        }
+                        currentCall.execute().use { resp ->
                             if (!resp.isSuccessful) throw Exception("HTTP ${resp.code}")
-                            val src = resp.body?.byteStream() ?: throw Exception("空响应")
+                            val body = resp.body ?: throw Exception("空响应")
+                            if (body.contentLength() > MAX_MEDIA_BYTES)
+                                throw Exception("文件超过单项下载上限 ${fmtBytes(MAX_MEDIA_BYTES)}")
+                            val src = body.byteStream()
                             tmp.outputStream().use { out ->
-                                // 流式落盘并节流上报字节进度，驱动灵动岛/状态栏实时刷新
                                 val buf = ByteArray(1 shl 16)
                                 var acc = 0L
+                                var totalRead = 0L
                                 var lastTick = 0L
                                 while (true) {
+                                    if (canceled(id) || Thread.currentThread().isInterrupted)
+                                        throw InterruptedException()
                                     val n = src.read(buf)
                                     if (n < 0) break
+                                    if (canceled(id) || Thread.currentThread().isInterrupted)
+                                        throw InterruptedException()
+                                    if (n.toLong() > MAX_MEDIA_BYTES - totalRead)
+                                        throw Exception("文件超过单项下载上限 ${fmtBytes(MAX_MEDIA_BYTES)}")
+                                    totalRead += n
                                     out.write(buf, 0, n)
                                     acc += n
-                                    val t = System.currentTimeMillis()
-                                    if (acc >= (256L shl 10) || t - lastTick >= 250) {
+                                    val now = System.currentTimeMillis()
+                                    if (acc >= (256L shl 10) || now - lastTick >= 250) {
                                         Store.db.incTaskBytes(id, acc)
                                         refresh()
                                         acc = 0L
-                                        lastTick = t
+                                        lastTick = now
                                     }
                                 }
                                 if (acc > 0L) { Store.db.incTaskBytes(id, acc); refresh() }
                             }
                         }
+                        if (canceled(id) || Thread.currentThread().isInterrupted) throw InterruptedException()
                         val size = tmp.length()
                         if (size == 0L) throw Exception("空文件")
                         if (!tmp.renameTo(dest)) {
                             tmp.copyTo(dest, overwrite = true)
                             tmp.delete()
                         }
-                        if (r != route) routeMemory[id] = r  // 记住成功路由
+                        if (r != route) routeMemory[id] = r
                         return@withContext size
-                    } catch (e: Exception) {
-                        last = e
+                    } catch (e: InterruptedException) {
                         tmp.delete()
-                        if (tryI == 0) kotlinx.coroutines.delay(800)
+                        throw e
+                    } catch (e: IOException) {
+                        tmp.delete()
+                        if (canceled(id) || Thread.currentThread().isInterrupted) throw InterruptedException()
+                        last = e
+                        if (tryI == 0) {
+                            if (canceled(id) || Thread.currentThread().isInterrupted) throw InterruptedException()
+                            kotlinx.coroutines.delay(800)
+                        }
+                    } catch (e: Exception) {
+                        tmp.delete()
+                        if (canceled(id) || Thread.currentThread().isInterrupted) throw InterruptedException()
+                        last = e
+                        if (tryI == 0) {
+                            if (canceled(id) || Thread.currentThread().isInterrupted) throw InterruptedException()
+                            kotlinx.coroutines.delay(800)
+                        }
+                    } finally {
+                        call?.let { activeCalls.remove(id, it) }
                     }
                 }
             }
@@ -528,11 +911,14 @@ class TaskManager {
 
     private val routeMemory = java.util.concurrent.ConcurrentHashMap<Long, String?>()
 
-    /** 活跃下载的 dest 与 .part 绝对路径集合（.part 带 taskId 区分并发）；供残留清理排除。 */
+    /** 正在执行 HTTP/part 写入的路径。 */
     private val activePaths = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** 已落盘、正在做 hash/DB 提交的 dest 也必须排除于 residueSweep。 */
+    private val activeDestinations = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
-    /** 暴露活跃下载路径（dest 与 .part），MediaFiles.residueSweep 在清理前排除以防误删。 */
-    fun activeDownloadPaths(): Set<String> = activePaths
+    /** 活跃下载及提交中的 dest/.part 路径，MediaFiles.residueSweep 清理前排除。 */
+    fun activeDownloadPaths(): Set<String> =
+        (activePaths.toSet() + activeDestinations.toSet())
 
     /** 视频抽帧做缩略图；失败返回空串。复用 VideoThumbs 健壮抽帧。 */
     private fun makeVideoThumb(video: File): String =
@@ -808,11 +1194,11 @@ class TaskManager {
      * 属主 App（Edqiu）新下载的文件由此自动入账，不再依赖用户手动点「开始同步」。
      * 无登记目录 / 目录不可达 / 同步进行中：静默跳过（自动通道不打扰用户）。
      */
-    fun autoSyncExternal(): ExternalSyncReport? {
+    fun autoSyncExternal(isCancelled: () -> Boolean = { false }): ExternalSyncReport? {
         val dir = runCatching { Store.prefs.syncDir }.getOrNull()?.trim().orEmpty()
         if (dir.isBlank()) return null
         return try {
-            syncExternalDir(dir)
+            syncExternalDir(dir, isCancelled = isCancelled)
         } catch (e: Exception) {
             android.util.Log.w("TaskManager", "autoSyncExternal: ${e.message}")
             null
@@ -841,10 +1227,13 @@ class TaskManager {
     ): ExternalSyncReport {
         val root = dirPath.trim()
         val dir = File(root)
-        val useApi = dir.isDirectory     // File API 可读走本地；root 直读仅在不可读时启用
+        val useApi = canUseFileApi(dir) // Only trust File enumeration when full access is granted or this is app-private.
         val entries: List<RootIO.RootEntry>? = if (useApi) null else {
             if (!RootIO.available()) throw Exception(UNREACHABLE_DIR_MSG)
-            RootIO.listTree(root) ?: throw Exception(UNREACHABLE_DIR_MSG)
+            RootIO.listTree(root, isCancelled) ?: if (isCancelled()) {
+                refresh()
+                return ExternalSyncReport(0, 0, 0, 0, 0, true, cancelled = true, total = 0)
+            } else throw Exception(UNREACHABLE_DIR_MSG)
         }
         var registered = 0; var skippedDup = 0
         var authorized = 0; var tweetOnly = 0; var plain = 0
@@ -855,15 +1244,18 @@ class TaskManager {
         val cands = mutableListOf<Cand>()
         if (useApi) {
             dir.walkTopDown().filter { it.isFile && !it.name.startsWith(".") }.forEach { f ->
+                if (isCancelled()) return ExternalSyncReport(0, 0, 0, 0, 0, false, cancelled = true, total = 0)
                 if (f.extension.lowercase() !in MEDIA_EXTS) return@forEach
                 val side = f.absolutePath + EDQIU_META_SUFFIX
                 cands.add(Cand(f.absolutePath, f.length(), f.lastModified(),
                     if (File(side).isFile) side else null))
             }
         } else {
+            if (isCancelled()) return ExternalSyncReport(0, 0, 0, 0, 0, true, cancelled = true, total = 0)
             val sidecars = entries!!.filter { it.path.endsWith(EDQIU_META_SUFFIX) }
                 .mapTo(mutableSetOf()) { it.path.removeSuffix(EDQIU_META_SUFFIX) }
             entries.forEach { e ->
+                if (isCancelled()) return ExternalSyncReport(0, 0, 0, 0, 0, true, cancelled = true, total = 0)
                 val name = e.path.substringAfterLast('/')
                 if (name.startsWith(".") || e.path.substringAfterLast('.', "").lowercase() !in MEDIA_EXTS) return@forEach
                 cands.add(Cand(e.path, e.size, e.mtimeMs,
@@ -882,6 +1274,10 @@ class TaskManager {
         } else {
             val entryPaths = entries!!.mapTo(HashSet()) { it.path }
             rootExists = { p -> entryPaths.contains(p) }
+        }
+        if (isCancelled()) {
+            refresh()
+            return ExternalSyncReport(0, 0, 0, 0, 0, !useApi, cancelled = true, total = cands.size)
         }
         val staleRows = Store.db.externalDirRows(root.trimEnd('/'), appBase)
             .filter { (_, path, _) -> cands.none { it.path == path } && !rootExists(path) }
@@ -919,14 +1315,16 @@ class TaskManager {
             if (useApi) {
                 fresh.forEachIndexed { i, c ->
                     if (abortIfCancelled()) return partial()
-                    hashOf[c.path] = fileHash(File(c.path))
+                    hashOf[c.path] = fileHash(File(c.path), isCancelled)
+                    if (abortIfCancelled()) return partial()
                     onProgress("hash", i + 1, total, 0)
                 }
             } else {
                 // root 通道：40 个/条分批（与 md5Batch 内部一致），批次间可取消/报进度
                 fresh.map { it.path }.chunked(40).forEachIndexed { bi, chunk ->
                     if (abortIfCancelled()) return partial()
-                    hashOf.putAll(RootIO.md5Batch(chunk))
+                    hashOf.putAll(RootIO.md5Batch(chunk, isCancelled))
+                    if (abortIfCancelled()) return partial()
                     onProgress("hash", minOf((bi + 1) * 40, total), total, 0)
                 }
             }
@@ -937,13 +1335,25 @@ class TaskManager {
             val hash = hashOf[c.path] ?: ""
             if (hash.isNotBlank()) {
                 val dup = Store.db.findByHash(hash)
-                if (dup != null && !dup.third) { skippedDup++; continue }
+                if (dup != null && !dup.deleted) {
+                    if (dup.filePath.isNotBlank() && ContentAccess.existsRemote(dup.filePath)) {
+                        skippedDup++
+                        continue
+                    }
+                    // Repair a stale content-hash row whose prior file disappeared; keep its identity.
+                    if (Store.db.updateMediaRow(dup.id, c.path, c.size, "", hash)) {
+                        registered++
+                        onProgress("register", idx + 1, total, registered)
+                        continue
+                    }
+                }
             }
             val dlIso = mtimeIso(c.mtimeMs.takeIf { it > 0 } ?: System.currentTimeMillis())
             val ext = c.path.substringAfterLast('.', "").lowercase()
             val meta = if (c.sidecarPath != null) {
                 val text = if (useApi) runCatching { File(c.sidecarPath).readText() }.getOrNull()
-                           else RootIO.catText(c.sidecarPath)
+                           else RootIO.catText(c.sidecarPath, isCancelled)
+                if (abortIfCancelled()) return partial()
                 parseEdqiuMeta(text, c.path.substringAfterLast('/'))
             } else null
             val nameHit = EDQIU_NAME.matchEntire(c.path.substringAfterLast('/'))
@@ -1054,22 +1464,35 @@ class TaskManager {
         return changed
     }
 
+    /** Use ordinary File APIs only when app-private access is guaranteed or the user granted full-file access. */
+    private fun canUseFileApi(dir: File): Boolean {
+        if (!dir.isDirectory) return false
+        val appFiles = Store.appContext.getExternalFilesDir(null)?.let { runCatching { it.canonicalFile }.getOrNull() }
+        val candidate = runCatching { dir.canonicalFile }.getOrNull() ?: return false
+        if (appFiles != null && (candidate == appFiles || candidate.path.startsWith(appFiles.path + File.separator)))
+            return true
+        return android.os.Environment.isExternalStorageManager()
+    }
+
     /** 预检：验证目录可达并统计媒体数（File API 可读走本地；不可读 + 已 root 走 su 直读枚举）。 */
-    fun probeExternalDir(dirPath: String): ExternalProbe {
+    fun probeExternalDir(dirPath: String, isCancelled: () -> Boolean = { false}): ExternalProbe {
         val root = dirPath.trim()
         val dir = File(root)
-        val useApi = dir.isDirectory
+        val useApi = canUseFileApi(dir)
         if (!useApi && !RootIO.available()) throw Exception(UNREACHABLE_DIR_MSG)
         var total = 0; var edqiu = 0
         if (useApi) {
             dir.walkTopDown().filter { it.isFile && !it.name.startsWith(".") }.forEach { f ->
+                if (isCancelled()) throw java.util.concurrent.CancellationException("目录验证已取消")
                 if (f.extension.lowercase() !in MEDIA_EXTS) return@forEach
                 total++
                 if (File(f.absolutePath + EDQIU_META_SUFFIX).isFile ||
                     EDQIU_NAME.matches(f.name) || f.absolutePath.contains("com.ed.edqiu")) edqiu++
             }
         } else {
-            val entries = RootIO.listTree(root) ?: throw Exception(UNREACHABLE_DIR_MSG)
+            val entries = RootIO.listTree(root, isCancelled) ?: if (isCancelled())
+                throw java.util.concurrent.CancellationException("目录验证已取消")
+            else throw Exception(UNREACHABLE_DIR_MSG)
             val sidecars = entries.filter { it.path.endsWith(EDQIU_META_SUFFIX) }
                 .mapTo(mutableSetOf()) { it.path.removeSuffix(EDQIU_META_SUFFIX) }
             entries.forEach { e ->
@@ -1096,6 +1519,10 @@ class TaskManager {
     }
 
     companion object {
+        private const val MAX_ACTIVE_TASKS = 50
+        private const val MAX_INBOX_ITEMS = 10_000
+        private const val MAX_SHARE_LINKS = 20
+        private const val MAX_MEDIA_BYTES = 2L * 1024L * 1024L * 1024L
         private val VIDEO_EXTS = setOf("mp4", "webm", "mov", "m4v", "mkv")
         private val IMG_EXTS = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic")
         private val MEDIA_EXTS = VIDEO_EXTS + IMG_EXTS

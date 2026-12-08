@@ -60,13 +60,13 @@ data class ProxyCand(
             val i = auth.indexOf(':')
             val u = if (i < 0) auth else auth.substring(0, i)
             val p = if (i < 0) "" else auth.substring(i + 1)
-            java.net.URLEncoder.encode(u, "UTF-8") +
-                (if (p.isBlank()) "" else ":" + java.net.URLEncoder.encode(p, "UTF-8")) + "@"
+            java.net.URLEncoder.encode(u, "UTF-8").replace("+", "%20") +
+                (if (p.isBlank()) "" else ":" + java.net.URLEncoder.encode(p, "UTF-8").replace("+", "%20")) + "@"
         }
-        return "$type://$creds$host:$port"
+        return "$type://$creds${formatProxyHost(host)}:$port"
     }
     /** 对外展示（不含认证）。 */
-    fun label(): String = if (type == "direct") "直连" else "$type://$host:$port"
+    fun label(): String = if (type == "direct") "直连" else "$type://${formatProxyHost(host)}:$port"
 }
 
 data class ProxyLogItem(val id: Long, val ts: String, val event: String, val detail: String)
@@ -113,7 +113,8 @@ fun toIso(v: String?): String {
                 val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).apply {
                     timeZone = TimeZone.getTimeZone("UTC")
                 }
-                sdf.format(sdf.parse(clean.substring(0, 19))!!) + "Z"
+                val parsed = sdf.parse(clean.substring(0, 19)) ?: return@runCatching ""
+                sdf.format(parsed) + "Z"
             } else {
                 // 平台原始格式：Twitter "EEE MMM dd HH:mm:ss +0000 yyyy"
                 val sdf = SimpleDateFormat("EEE MMM dd HH:mm:ss Z yyyy", Locale.US)
@@ -125,7 +126,7 @@ fun toIso(v: String?): String {
 
 // ---------------- SQLite ----------------
 
-class Db(context: Context) : SQLiteOpenHelper(context, "app.db", null, 7) {
+class Db(context: Context) : SQLiteOpenHelper(context, "app.db", null, 8) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -146,7 +147,7 @@ class Db(context: Context) : SQLiteOpenHelper(context, "app.db", null, 7) {
             file_path TEXT DEFAULT '', thumb_path TEXT DEFAULT '', ext TEXT DEFAULT '',
             file_size INTEGER DEFAULT 0, width INTEGER DEFAULT 0, height INTEGER DEFAULT 0,
             source_url TEXT DEFAULT '', downloaded_at TEXT DEFAULT '',
-            content_hash TEXT DEFAULT '', origin TEXT DEFAULT '',
+            content_hash TEXT DEFAULT '', origin TEXT DEFAULT '', task_id INTEGER DEFAULT 0,
             deleted INTEGER DEFAULT 0, deleted_at TEXT DEFAULT '',
             UNIQUE(post_row_id, media_index))""")
         db.execSQL(
@@ -170,6 +171,7 @@ class Db(context: Context) : SQLiteOpenHelper(context, "app.db", null, 7) {
         ensureV5(db)  // 幂等：别名表 + 索引（media.content_hash 已在上面建列）
         ensureV6(db)
         ensureV7(db)
+        ensureV8(db)
     }
 
     /** 检查列是否存在。 */
@@ -216,10 +218,9 @@ class Db(context: Context) : SQLiteOpenHelper(context, "app.db", null, 7) {
             createInbox(db)
             db.execSQL("ALTER TABLE media ADD COLUMN deleted INTEGER DEFAULT 0")
         }
-        if (oldV < 3) {
-            // preview_url 放末列：新表 CREATE 与 ALTER 迁移后的列序一致
-            db.execSQL("ALTER TABLE inbox ADD COLUMN preview_url TEXT DEFAULT ''")
-        }
+            if (oldV < 3 && !colExists(db, "inbox", "preview_url")) {
+                db.execSQL("ALTER TABLE inbox ADD COLUMN preview_url TEXT DEFAULT ''")
+            }
         if (oldV < 4) {
             // 回收站删除时间（v4 新装由 onCreate 直接建列；旧库 ALTER 补列）
             db.execSQL("ALTER TABLE media ADD COLUMN deleted_at TEXT DEFAULT ''")
@@ -233,9 +234,10 @@ class Db(context: Context) : SQLiteOpenHelper(context, "app.db", null, 7) {
             ensureV6(db)
         }
         if (oldV < 7) {
-            // v7：posts.task_id（任务→帖子归属，删除任务级联清素材），ensureV7 幂等执行
+            // v7：posts.task_id（历史归属迁移到 media.task_id）
             ensureV7(db)
         }
+        if (oldV < 8) ensureV8(db)
     }
 
     override fun onOpen(db: SQLiteDatabase) {
@@ -243,6 +245,7 @@ class Db(context: Context) : SQLiteOpenHelper(context, "app.db", null, 7) {
         ensureV5(db)
         ensureV6(db)
         ensureV7(db)
+        ensureV8(db)
     }
 
     /** v6 结构自愈（幂等）：media.origin 素材来源标记（''=自下载，'edqiu'=Edqiu 导入）。 */
@@ -255,6 +258,15 @@ class Db(context: Context) : SQLiteOpenHelper(context, "app.db", null, 7) {
     fun ensureV7(db: SQLiteDatabase) {
         if (!colExists(db, "posts", "task_id"))
             db.execSQL("ALTER TABLE posts ADD COLUMN task_id INTEGER DEFAULT 0")
+    }
+
+    /** v8：素材记录保存实际创建它的任务，避免整帖归属导致删除历史素材。 */
+    fun ensureV8(db: SQLiteDatabase) {
+        if (!colExists(db, "media", "task_id"))
+            db.execSQL("ALTER TABLE media ADD COLUMN task_id INTEGER DEFAULT 0")
+        // Legacy media ownership cannot be inferred safely from posts.task_id: one post can
+        // have been downloaded by several tasks. Keep migrated rows at task_id=0 to avoid
+        // deleting unrelated historical media when a task is removed.
     }
 
     // ---------- authors / posts / media ----------
@@ -316,13 +328,15 @@ class Db(context: Context) : SQLiteOpenHelper(context, "app.db", null, 7) {
                 arrayOf<Any?>(name, name, avatar, avatar, profile, profile, hitId))
             return hitId
         }
+        // Concurrent workers may observe the same missing author; ignore the losing insert and
+        // resolve the winner by the unique (platform, handle) key instead of failing a task.
         db.execSQL(
-            """INSERT INTO authors(platform, handle, platform_uid, name, avatar_url, profile_url)
+            """INSERT OR IGNORE INTO authors(platform, handle, platform_uid, name, avatar_url, profile_url)
                VALUES(?,?,?,?,?,?)""",
             arrayOf<Any?>(platform, handle, uid, name, avatar, profile))
         return readableDatabase.rawQuery(
             "SELECT id FROM authors WHERE platform=? AND handle=?", arrayOf<String>(platform, handle)).use {
-            it.moveToFirst(); it.getLong(0)
+            if (it.moveToFirst()) it.getLong(0) else throw IllegalStateException("作者写入后未找到：$platform/$handle")
         }
     }
 
@@ -339,40 +353,121 @@ class Db(context: Context) : SQLiteOpenHelper(context, "app.db", null, 7) {
         }
     }
 
-    /** 记录帖子归属到下载任务（后下载的任务覆盖旧归属，删除旧任务不会误删仍在库的素材）。 */
+    /** 删除任务时只软删由该任务实际写入的素材。 */
+    /** Legacy post-level task marker retained for migration compatibility; media rows use their own task_id. */
     fun attachPostToTask(postRowId: Long, taskId: Long) {
         writableDatabase.execSQL("UPDATE posts SET task_id=? WHERE id=?",
-            arrayOf<Any?>(taskId.toString(), postRowId.toString()))
+            arrayOf<Any?>(taskId, postRowId))
     }
 
-    /** 删除任务时级联软删其产生的素材（进回收站，可恢复）。 */
     fun softDeleteTaskMedia(taskId: Long) {
-        val now = nowIso()
         writableDatabase.execSQL(
-            "UPDATE media SET deleted=1, deleted_at=? WHERE deleted=0 AND post_row_id IN " +
-                "(SELECT id FROM posts WHERE task_id=?)",
-            arrayOf<Any?>(now, taskId.toString()))
+            "UPDATE media SET deleted=1, deleted_at=? WHERE deleted=0 AND task_id=?",
+            arrayOf<Any?>(nowIso(), taskId))
     }
 
-    /** mediaIndex 传 -1 = 自动分配（nextMediaIndex：同帖现有最大值+1，回收站条目也占位）。
-     *  contentHash 下载链路必传；外部导入可为空（省去大文件全量 IO）。 */
+    fun deleteTaskAndMedia(taskId: Long) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.execSQL("UPDATE media SET deleted=1, deleted_at=? WHERE deleted=0 AND task_id=?",
+                arrayOf<Any?>(nowIso(), taskId))
+            db.execSQL("UPDATE inbox SET status='captured', error='', task_id=0 WHERE task_id=?",
+                arrayOf<Any?>(taskId))
+            db.execSQL("DELETE FROM tasks WHERE id=?", arrayOf<Any?>(taskId))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun claimQueuedTask(taskId: Long): Boolean {
+        val values = ContentValues().apply { put("status", "running") }
+        return writableDatabase.update("tasks", values, "id=? AND status='queued'", arrayOf(taskId.toString())) > 0
+    }
+
+    fun cancelQueuedTask(taskId: Long): Boolean {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val values = ContentValues().apply {
+                put("status", "canceled"); put("finished_at", nowIso())
+            }
+            if (db.update("tasks", values, "id=? AND status='queued'", arrayOf(taskId.toString())) == 0)
+                return false
+            // Keep task_id so retrying this canceled task can reconnect the inbox row.
+            db.execSQL("UPDATE inbox SET status='captured', error='' WHERE task_id=?",
+                arrayOf<Any?>(taskId))
+            db.setTransactionSuccessful()
+            return true
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun markTaskCanceling(taskId: Long): Boolean {
+        val values = ContentValues().apply { put("status", "canceling") }
+        return writableDatabase.update("tasks", values, "id=? AND status='running'", arrayOf(taskId.toString())) > 0
+    }
+
+    fun finishTask(taskId: Long, status: String, error: String, message: String): Boolean {
+        val values = ContentValues().apply {
+            put("status", status); put("error", error); put("message", message); put("finished_at", nowIso())
+        }
+        val where = if (status == "canceled") "id=? AND status IN ('running','canceling')"
+            else "id=? AND status='running'"
+        return writableDatabase.update("tasks", values, where, arrayOf(taskId.toString())) > 0
+    }
+
+    fun taskStatus(taskId: Long): String? = taskStatus(readableDatabase, taskId)
+
+    private fun taskStatus(db: SQLiteDatabase, taskId: Long): String? =
+        db.rawQuery("SELECT status FROM tasks WHERE id=?", arrayOf(taskId.toString())).use {
+            if (it.moveToFirst()) it.getString(0) else null
+        }
+
+    fun recoverInterruptedTasks() {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.execSQL("UPDATE tasks SET status='error', error='应用重启，任务中断', finished_at=? " +
+                "WHERE status IN ('queued','running','canceling')", arrayOf<Any?>(nowIso()))
+            db.execSQL(
+                """UPDATE inbox SET
+                   status=COALESCE((SELECT CASE status WHEN 'done' THEN 'downloaded' WHEN 'partial' THEN 'downloaded' WHEN 'canceled' THEN 'captured' ELSE 'failed' END FROM tasks WHERE tasks.id=inbox.task_id), 'captured'),
+                   error=COALESCE((SELECT error FROM tasks WHERE tasks.id=inbox.task_id), ''),
+                   task_id=CASE WHEN EXISTS(SELECT 1 FROM tasks WHERE tasks.id=inbox.task_id) THEN task_id ELSE 0 END
+                   WHERE status='downloading'""")
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** mediaIndex 传 -1 = 自动分配；外部导入的 taskId 留为 0。 */
     fun addMedia(postRowId: Long, mediaIndex: Int, mediaType: String, filePath: String,
                  ext: String, fileSize: Long, width: Int, height: Int, sourceUrl: String,
                  thumbPath: String, contentHash: String = "", origin: String = "",
-                 downloadedAt: String = ""): Boolean {
-        val idx = if (mediaIndex >= 0) mediaIndex else nextMediaIndex(postRowId)
-        val cv = ContentValues().apply {
-            put("post_row_id", postRowId); put("media_index", idx)
-            put("media_type", mediaType); put("file_path", filePath)
-            put("thumb_path", thumbPath); put("ext", ext); put("file_size", fileSize)
-            put("width", width); put("height", height);             put("source_url", sourceUrl)
-            put("content_hash", contentHash)
-            put("origin", origin)
-            // downloadedAt 空 = 现在（下载完成）；外部导入传文件真实落盘时刻，时间线不因导入动作浮顶
-            put("downloaded_at", downloadedAt.ifBlank { nowIso() })
+                 downloadedAt: String = "", taskId: Long = 0): Boolean {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            if (taskId != 0L && taskStatus(db, taskId) != "running") return false
+            val idx = if (mediaIndex >= 0) mediaIndex else nextMediaIndex(postRowId)
+            val cv = ContentValues().apply {
+                put("post_row_id", postRowId); put("media_index", idx)
+                put("media_type", mediaType); put("file_path", filePath)
+                put("thumb_path", thumbPath); put("ext", ext); put("file_size", fileSize)
+                put("width", width); put("height", height); put("source_url", sourceUrl)
+                put("content_hash", contentHash); put("origin", origin); put("task_id", taskId)
+                put("downloaded_at", downloadedAt.ifBlank { nowIso() })
+            }
+            val inserted = db.insertWithOnConflict("media", null, cv, SQLiteDatabase.CONFLICT_IGNORE) != -1L
+            if (inserted) db.setTransactionSuccessful()
+            return inserted
+        } finally {
+            db.endTransaction()
         }
-        return writableDatabase.insertWithOnConflict(
-            "media", null, cv, SQLiteDatabase.CONFLICT_IGNORE) != -1L
     }
 
     /** 同帖下一个可用 media_index（含回收站条目占用，防复活冲突）。 */
@@ -381,32 +476,58 @@ class Db(context: Context) : SQLiteOpenHelper(context, "app.db", null, 7) {
             "SELECT COALESCE(MAX(media_index),-1)+1 FROM media WHERE post_row_id=?",
             arrayOf<String>(postRowId.toString())).use { it.moveToFirst(); it.getInt(0) }
 
-    /** 内容 hash 查重（IG p/reel 裂帖等场景归并依据）。返回 (mediaId, postRowId, deleted)；null=无重复。 */
-    fun findByHash(hash: String): Triple<Long, Long, Boolean>? {
+    data class HashMatch(val id: Long, val postRowId: Long, val deleted: Boolean, val filePath: String)
+
+    /** 内容 hash 查重（IG p/reel 裂帖等场景归并依据）；返回路径供调用方核验文件是否仍在。 */
+    fun findByHash(hash: String): HashMatch? {
         if (hash.isBlank()) return null
         return readableDatabase.rawQuery(
-            "SELECT id, post_row_id, deleted FROM media WHERE content_hash=? LIMIT 1",
+            "SELECT id, post_row_id, deleted, file_path FROM media WHERE content_hash=? LIMIT 1",
             arrayOf<String>(hash)).use {
-            if (it.moveToFirst()) Triple(it.getLong(0), it.getLong(1), it.getInt(2) == 1) else null
+            if (it.moveToFirst()) HashMatch(it.getLong(0), it.getLong(1), it.getInt(2) == 1,
+                it.getString(3) ?: "") else null
         }
     }
 
-    /** 重下复用已有 DB 行（文件丢失重下 / hash 命中顶替）：更新文件字段 + 下载时间（排序浮顶）。
-     *  旧文件若在别处且仍存在则顺带清掉，防孤儿。 */
-    fun updateMediaRow(id: Long, filePath: String, fileSize: Long, thumbPath: String, contentHash: String) {
-        val old = readableDatabase.rawQuery(
-            "SELECT file_path FROM media WHERE id=?", arrayOf<String>(id.toString())).use {
-            if (it.moveToFirst()) it.getString(0) ?: "" else ""
+    fun updateMediaRow(
+        id: Long, filePath: String, fileSize: Long, thumbPath: String, contentHash: String,
+        taskId: Long? = null, restore: Boolean = false,
+    ): Boolean {
+        val db = writableDatabase
+        var oldPaths: List<String> = emptyList()
+        db.beginTransaction()
+        try {
+            if (taskId != null && taskStatus(db, taskId) != "running") return false
+            oldPaths = db.rawQuery("SELECT file_path, thumb_path FROM media WHERE id=?", arrayOf(id.toString())).use {
+                if (it.moveToFirst()) listOf(it.getString(0) ?: "", it.getString(1) ?: "") else emptyList()
+            }
+            if (oldPaths.isEmpty()) return false
+            val cv = ContentValues().apply {
+                put("file_path", filePath); put("file_size", fileSize)
+                put("thumb_path", thumbPath); put("content_hash", contentHash)
+                put("downloaded_at", nowIso())
+                taskId?.let { put("task_id", it) }
+                if (restore) { put("deleted", 0); put("deleted_at", "") }
+            }
+            if (db.update("media", cv, "id=?", arrayOf(id.toString())) == 0) return false
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
-        if (old.isNotBlank() && old != filePath && java.io.File(old).exists()) {
-            java.io.File(old).delete()
-        }
-        val cv = ContentValues().apply {
-            put("file_path", filePath); put("file_size", fileSize)
-            put("thumb_path", thumbPath); put("content_hash", contentHash)
-            put("downloaded_at", nowIso())
-        }
-        writableDatabase.update("media", cv, "id=?", arrayOf<String>(id.toString()))
+        oldPaths.filter { it.isNotBlank() && it != filePath && it != thumbPath }.distinct()
+            .forEach { deleteUnreferencedOwnedFile(it, id) }
+        return true
+    }
+
+    private fun deleteUnreferencedOwnedFile(path: String, mediaId: Long) {
+        val downloads = Store.appContext.getExternalFilesDir(null)?.let { java.io.File(it, "downloads") } ?: return
+        val target = runCatching { java.io.File(path).canonicalFile }.getOrNull() ?: return
+        val root = runCatching { downloads.canonicalFile }.getOrNull() ?: return
+        if (!target.path.startsWith(root.path + java.io.File.separator)) return
+        val referenced = readableDatabase.rawQuery(
+            "SELECT 1 FROM media WHERE id!=? AND (file_path=? OR thumb_path=?) LIMIT 1",
+            arrayOf(mediaId.toString(), path, path)).use { it.moveToFirst() }
+        if (!referenced) target.delete()
     }
 
     /** 回写缩略图路径（视频封面惰性补生成后调用）。 */
@@ -603,8 +724,9 @@ class Db(context: Context) : SQLiteOpenHelper(context, "app.db", null, 7) {
         }
         val rows = readableDatabase.rawQuery(
             """SELECT a.id, a.platform, a.handle, a.name, a.avatar_url, a.profile_url,
-               COUNT(m.id) AS cnt, MAX(p.created_at) AS latest$where
-               GROUP BY a.id ORDER BY latest DESC LIMIT ? OFFSET ?""",
+               COUNT(m.id) AS cnt,
+                MAX(COALESCE(NULLIF(m.downloaded_at,''), p.created_at)) AS latest$where
+               GROUP BY a.id ORDER BY cnt DESC, latest DESC LIMIT ? OFFSET ?""",
             (args + listOf(limit.toString(), offset.toString())).toTypedArray()).use { cur ->
             val out = mutableListOf<AuthorItem>()
             while (cur.moveToNext()) {
@@ -709,8 +831,24 @@ class Db(context: Context) : SQLiteOpenHelper(context, "app.db", null, 7) {
             arrayOf<Any?>(nowIso()))
     }
 
-    fun restoreMedia(id: Long) {
-        writableDatabase.execSQL("UPDATE media SET deleted=0, deleted_at='' WHERE id=?", arrayOf<Any?>(id))
+    fun restoreMedia(id: Long, taskId: Long? = null): Boolean {
+        val db = writableDatabase
+        if (taskId == null) {
+            db.execSQL("UPDATE media SET deleted=0, deleted_at='' WHERE id=?", arrayOf<Any?>(id))
+            return true
+        }
+        db.beginTransaction()
+        try {
+            if (taskStatus(db, taskId) != "running") return false
+            val values = ContentValues().apply {
+                put("deleted", 0); put("deleted_at", ""); put("task_id", taskId)
+            }
+            val changed = db.update("media", values, "id=?", arrayOf(id.toString())) > 0
+            if (changed) db.setTransactionSuccessful()
+            return changed
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun restoreAll() {
@@ -800,9 +938,10 @@ class Db(context: Context) : SQLiteOpenHelper(context, "app.db", null, 7) {
         return n
     }
 
-    fun listDeleted(): List<MediaItem> =
+    fun listDeleted(limit: Int = 200, offset: Int = 0): List<MediaItem> =
         readableDatabase.rawQuery(
-            "SELECT $mediaCols FROM media m JOIN posts p ON p.id=m.post_row_id JOIN authors a ON a.id=p.author_id WHERE m.deleted=1 ORDER BY m.id DESC LIMIT 200", null).use { cur ->
+            "SELECT $mediaCols FROM media m JOIN posts p ON p.id=m.post_row_id JOIN authors a ON a.id=p.author_id WHERE m.deleted=1 ORDER BY m.id DESC LIMIT ? OFFSET ?",
+            arrayOf(limit.toString(), offset.toString())).use { cur ->
             val out = mutableListOf<MediaItem>()
             while (cur.moveToNext()) out.add(mediaRow(cur))
             out
@@ -844,27 +983,43 @@ class Db(context: Context) : SQLiteOpenHelper(context, "app.db", null, 7) {
 
     // ---------- 收件箱 ----------
 
+    /** Insert a canonical URL once; null means another capture already owns this inbox row. */
+    fun captureInboxIfAbsent(url: String, platform: String, kind: String): Long? {
+        val values = ContentValues().apply {
+            put("url", url); put("platform", platform); put("kind", kind); put("captured_at", nowIso())
+        }
+        val id = writableDatabase.insertWithOnConflict("inbox", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+        if (id != -1L) return id
+        writableDatabase.execSQL("UPDATE inbox SET captured_at=? WHERE url=?",
+            arrayOf<Any?>(nowIso(), url))
+        return null
+    }
+
     fun captureInbox(url: String, platform: String, kind: String): Long {
-        writableDatabase.execSQL(
-            """INSERT INTO inbox(url, platform, kind, captured_at) VALUES(?,?,?,?)
-            ON CONFLICT(url) DO UPDATE SET captured_at=excluded.captured_at""",
-            arrayOf<Any?>(url, platform, kind, nowIso()))
+        captureInboxIfAbsent(url, platform, kind)
         return readableDatabase.rawQuery("SELECT id FROM inbox WHERE url=?", arrayOf<String>(url)).use {
-            it.moveToFirst(); it.getLong(0)
+            if (it.moveToFirst()) it.getLong(0) else throw IllegalStateException("收件箱记录写入失败")
         }
     }
 
     fun updateInboxMeta(id: Long, platform: String, kind: String, handle: String, name: String,
                         avatar: String, text: String, mediaCount: Int, preview: String = "") {
         writableDatabase.execSQL(
-            """UPDATE inbox SET platform=?, kind=?, handle=?, name=?, avatar_url=?, text=?, media_count=?,
+            """UPDATE inbox SET platform=?, kind=?,
+            handle=CASE WHEN ?!='' THEN ? ELSE handle END,
+            name=CASE WHEN ?!='' THEN ? ELSE name END,
+            avatar_url=CASE WHEN ?!='' THEN ? ELSE avatar_url END,
+            text=CASE WHEN ?!='' THEN ? ELSE text END,
+            media_count=CASE WHEN ?>0 THEN ? ELSE media_count END,
             preview_url=CASE WHEN ?!='' THEN ? ELSE preview_url END WHERE id=?""",
-            arrayOf<Any?>(platform, kind, handle, name, avatar, text, mediaCount, preview, preview, id))
+            arrayOf<Any?>(platform, kind,
+                handle, handle, name, name, avatar, avatar, text, text,
+                mediaCount, mediaCount, preview, preview, id))
     }
 
-    fun updateInboxStatus(id: Long, status: String, error: String = "", taskId: Long = 0) {
+    fun updateInboxStatus(id: Long, status: String, error: String = "", taskId: Long? = null) {
         writableDatabase.execSQL(
-            "UPDATE inbox SET status=?, error=?, task_id=? WHERE id=?",
+            "UPDATE inbox SET status=?, error=?, task_id=COALESCE(?, task_id) WHERE id=?",
             arrayOf<Any?>(status, error, taskId, id))
     }
 
@@ -882,14 +1037,34 @@ class Db(context: Context) : SQLiteOpenHelper(context, "app.db", null, 7) {
     fun inboxUrlExists(url: String): Boolean =
         readableDatabase.rawQuery("SELECT 1 FROM inbox WHERE url=? LIMIT 1", arrayOf<String>(url)).use { it.moveToFirst() }
 
-    fun listInbox(status: String = ""): List<InboxItem> {
+    fun inboxCount(status: String = ""): Int =
+        readableDatabase.rawQuery(
+            if (status.isBlank()) "SELECT COUNT(*) FROM inbox" else "SELECT COUNT(*) FROM inbox WHERE status=?",
+            if (status.isBlank()) null else arrayOf(status)
+        ).use { it.moveToFirst(); it.getInt(0) }
+
+    fun listInbox(status: String = "", limit: Int = 300, offset: Int = 0): List<InboxItem> {
         val sql = if (status.isBlank())
-            "SELECT * FROM inbox ORDER BY id DESC LIMIT 300"
-        else "SELECT * FROM inbox WHERE status=? ORDER BY id DESC LIMIT 300"
-        return readableDatabase.rawQuery(sql, if (status.isBlank()) null else arrayOf<String>(status)).use { cur ->
+            "SELECT * FROM inbox ORDER BY id DESC LIMIT ? OFFSET ?"
+        else "SELECT * FROM inbox WHERE status=? ORDER BY id DESC LIMIT ? OFFSET ?"
+        val args = if (status.isBlank()) arrayOf(limit.toString(), offset.toString())
+            else arrayOf(status, limit.toString(), offset.toString())
+        return readableDatabase.rawQuery(sql, args).use { cur ->
             val out = mutableListOf<InboxItem>()
             while (cur.moveToNext()) out.add(inboxRow(cur))
             out
+        }
+    }
+
+    /** All IDs for batch operations that must span the visible, paginated inbox window. */
+    fun listInboxIds(statuses: List<String>): List<Long> {
+        if (statuses.isEmpty()) return emptyList()
+        val placeholders = statuses.joinToString(",") { "?" }
+        return readableDatabase.rawQuery(
+            "SELECT id FROM inbox WHERE status IN ($placeholders) ORDER BY id DESC",
+            statuses.toTypedArray(),
+        ).use { cursor ->
+            buildList { while (cursor.moveToNext()) add(cursor.getLong(0)) }
         }
     }
 
@@ -937,9 +1112,22 @@ class Db(context: Context) : SQLiteOpenHelper(context, "app.db", null, 7) {
             c.getInt(7), c.getInt(8), c.getInt(9), c.getLong(10), g(11), g(12))
     }
 
+    fun activeTaskCount(): Int = readableDatabase.rawQuery(
+        "SELECT COUNT(*) FROM tasks WHERE status IN ('queued','running','canceling')", null
+    ).use { it.moveToFirst(); it.getInt(0) }
+
+    fun taskStatusCounts(): Map<String, Int> = readableDatabase.rawQuery(
+        "SELECT status, COUNT(*) FROM tasks GROUP BY status", null
+    ).use { cursor ->
+        buildMap {
+            while (cursor.moveToNext()) put(cursor.getString(0) ?: "", cursor.getInt(1))
+        }
+    }
+
     fun listTasks(limit: Int = 80): List<TaskItem> =
         readableDatabase.rawQuery(
-            "SELECT * FROM tasks ORDER BY id DESC LIMIT ?", arrayOf<String>(limit.toString())).use { cur ->
+            "SELECT * FROM tasks ORDER BY CASE WHEN status IN ('queued','running','canceling') THEN 0 ELSE 1 END, id DESC LIMIT ?",
+            arrayOf<String>(limit.toString())).use { cur ->
             val out = mutableListOf<TaskItem>()
             while (cur.moveToNext()) out.add(taskRow(cur))
             out
@@ -949,7 +1137,7 @@ class Db(context: Context) : SQLiteOpenHelper(context, "app.db", null, 7) {
 
     fun runningTaskIds(): List<Long> =
         readableDatabase.rawQuery(
-            "SELECT id FROM tasks WHERE status IN ('queued','running')", null).use { cur ->
+            "SELECT id FROM tasks WHERE status IN ('queued','running','canceling')", null).use { cur ->
             val out = mutableListOf<Long>()
             while (cur.moveToNext()) out.add(cur.getLong(0))
             out
@@ -992,9 +1180,22 @@ class Db(context: Context) : SQLiteOpenHelper(context, "app.db", null, 7) {
 
     fun addProxyLog(event: String, detail: String) {
         writableDatabase.execSQL("INSERT INTO proxy_log(ts, event, detail) VALUES(?,?,?)",
-            arrayOf<Any?>(nowIso(), event, detail))
+            arrayOf<Any?>(nowIso(), event, ProxyUrl.redact(detail)))
         writableDatabase.execSQL(
             "DELETE FROM proxy_log WHERE id NOT IN (SELECT id FROM proxy_log ORDER BY id DESC LIMIT 200)")
+    }
+
+    fun redactProxyLogs() {
+        val rows = readableDatabase.rawQuery("SELECT id, detail FROM proxy_log", null).use { cur ->
+            buildList {
+                while (cur.moveToNext()) add(cur.getLong(0) to (cur.getString(1) ?: ""))
+            }
+        }
+        rows.forEach { (id, detail) ->
+            val safe = ProxyUrl.redact(detail)
+            if (safe != detail) writableDatabase.execSQL(
+                "UPDATE proxy_log SET detail=? WHERE id=?", arrayOf<Any?>(safe, id))
+        }
     }
 
     fun proxyLogs(limit: Int = 60): List<ProxyLogItem> =

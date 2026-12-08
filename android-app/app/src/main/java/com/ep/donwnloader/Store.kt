@@ -51,9 +51,6 @@ object Store {
     /** 自定义主题种子色 "#RRGGBB"；"" = 默认深蓝（运行时状态） */
     var accentSeed by androidx.compose.runtime.mutableStateOf("")
 
-    /** 壁纸舞台：自定义壁纸的本地文件路径；"" = 默认极光色场（运行时状态，设置页即时生效） */
-    var stageWallpaper by androidx.compose.runtime.mutableStateOf("")
-
     /** 底部当前 tab（0 下载 / 1 素材库 / 2 代理 / 3 设置）；空状态跨页引导跳转用 */
     var selectedTab by androidx.compose.runtime.mutableIntStateOf(0)
 
@@ -69,21 +66,23 @@ object Store {
         } catch (e: Exception) { null }
     }
 
-    private var inited = false
+    @Volatile private var inited = false
+    private val servicesStarted = java.util.concurrent.atomic.AtomicBoolean(false)
 
-    fun init(ctx: Context) {
-        if (inited) return
-        inited = true
+    @Synchronized
+    fun init(ctx: Context, startServices: Boolean = true) {
+        if (inited) {
+            if (startServices) startAppServices()
+            return
+        }
         appContext = ctx.applicationContext
         db = Db(appContext)
         prefs = Prefs(appContext)
         themeMode = prefs.themeMode
         accentSeed = prefs.accentSeed
-        stageWallpaper = prefs.stageWallpaper
         proxy = ProxyManager()
         tasks = TaskManager()
-        tasks.start()
-        proxy.start()
+        runCatching { db.redactProxyLogs() }
         // mirror 退役迁移（root 直读改造：镜像路径条目改指原路径）+ 物化缓存清理
         scope.launch(Dispatchers.IO) {
             runCatching { tasks.migrateMirrorPaths() }
@@ -106,6 +105,16 @@ object Store {
             .build()
         // T8.8：后台预热内嵌 Python + yt-dlp（首次降级提取不再卡启动开销）
         scope.launch(Dispatchers.IO) { runCatching { YtDlp.warmup() } }
+        inited = true
+        if (startServices) startAppServices()
+    }
+
+    /** Start app-owned workers only from a user-facing Activity/share entry, never from WorkManager init. */
+    @Synchronized
+    fun startAppServices() {
+        if (!inited || !servicesStarted.compareAndSet(false, true)) return
+        tasks.start()
+        proxy.start()
     }
 
     fun openUrl(url: String) {
@@ -125,7 +134,7 @@ class Prefs(ctx: Context) {
     /** 加密存储：敏感凭据（登录态/Cookie/Clash 配置）写入 Keystore 主密钥保护的
      *  EncryptedSharedPreferences。该库已标记 @Deprecated，但功能正确，加抑制。 */
     @Suppress("DEPRECATION")
-    private val secure: SharedPreferences = try {
+    private val secure: SharedPreferences? = try {
         val masterKey = MasterKey.Builder(ctx)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
             .build()
@@ -137,18 +146,33 @@ class Prefs(ctx: Context) {
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
         )
     } catch (t: Throwable) {
-        // 密钥库/加密不可用时降级为独立明文文件，至少与旧 sp 隔离
-        Log.w("Prefs", "EncryptedSharedPreferences 初始化失败，降级明文存储", t)
-        ctx.getSharedPreferences("settings_secure_fb", Context.MODE_PRIVATE)
+        // Fail closed: never persist secrets in a plaintext fallback file.
+        Log.e("Prefs", "加密存储不可用；敏感值仅在本进程内保留", t)
+        null
+    }
+
+    private fun secret(key: String): String = runCatching { secure?.getString(key, "") ?: "" }
+        .onFailure { Log.e("Prefs", "读取加密设置失败：$key", it) }
+        .getOrDefault("")
+
+    private fun putSecret(key: String, value: String) {
+        val store = secure
+        if (store == null) {
+            Log.e("Prefs", "加密存储不可用，未持久化敏感设置：$key")
+            return
+        }
+        runCatching { store.edit().putString(key, value).apply() }
+            .onFailure { Log.e("Prefs", "写入加密设置失败，敏感值未写入明文：$key", it) }
     }
 
     var proxyMode: String
         get() = sp.getString("proxy_mode", "auto") ?: "auto"
         set(v) = sp.edit().putString("proxy_mode", v).apply()
 
+    private var _manualProxy: String = secret("manual_proxy")
     var manualProxy: String
-        get() = sp.getString("manual_proxy", "") ?: ""
-        set(v) = sp.edit().putString("manual_proxy", v).apply()
+        get() = _manualProxy
+        set(v) { _manualProxy = v; putSecret("manual_proxy", v) }
 
     var autoOptimize: Boolean
         get() = sp.getBoolean("auto_optimize", true)
@@ -165,10 +189,10 @@ class Prefs(ctx: Context) {
 
     /** Instagram 会话 Cookie（至少含 sessionid=...），供移动 API 提取使用。
      *  内存缓存 + 加密存储双层；敏感凭据不落旧明文 sp。 */
-    private var _igCookie: String = secure.getString("ig_cookie", "") ?: ""
+    private var _igCookie: String = secret("ig_cookie")
     var igCookie: String
         get() = _igCookie
-        set(v) { _igCookie = v; secure.edit().putString("ig_cookie", v).apply() }
+        set(v) { _igCookie = v; putSecret("ig_cookie", v) }
 
     /** 系统分享后自动开始下载（关闭则仅捕获进收件箱） */
     var shareAutoDownload: Boolean
@@ -187,48 +211,49 @@ class Prefs(ctx: Context) {
 
     /** Clash 配置导入原文（http/socks5 节点参与候选，随每次检测重建）。
      *  内存缓存 + 加密存储双层；敏感凭据不落旧明文 sp。 */
-    private var _clashImport: String = secure.getString("clash_import", "") ?: ""
+    private var _clashImport: String = secret("clash_import")
     var clashImport: String
         get() = _clashImport
-        set(v) { _clashImport = v; secure.edit().putString("clash_import", v).apply() }
+        set(v) { _clashImport = v; putSecret("clash_import", v) }
 
     /** X / Twitter 登录 Cookie 双值：受限内容与主页解析用。
      *  内存缓存 + 加密存储双层；敏感凭据不落旧明文 sp。 */
-    private var _twAuthToken: String = secure.getString("tw_auth_token", "") ?: ""
+    private var _twAuthToken: String = secret("tw_auth_token")
     var twAuthToken: String
         get() = _twAuthToken
-        set(v) { _twAuthToken = v; secure.edit().putString("tw_auth_token", v).apply() }
+        set(v) { _twAuthToken = v; putSecret("tw_auth_token", v) }
 
-    private var _twCt0: String = secure.getString("tw_ct0", "") ?: ""
+    private var _twCt0: String = secret("tw_ct0")
     var twCt0: String
         get() = _twCt0
-        set(v) { _twCt0 = v; secure.edit().putString("tw_ct0", v).apply() }
+        set(v) { _twCt0 = v; putSecret("tw_ct0", v) }
 
-    /** 一次性迁移：旧明文 sp 中的敏感凭据迁到加密 secure。
-     *  若旧 sp 非空且 secure 为空则写入 secure 并更新内存缓存；
-     *  无论是否迁移，都从旧 sp 删除这四个键，确保 secure 为唯一权威存储。 */
+    /** 一次性迁移：旧明文凭据只在加密后持久化；Keystore 不可用时仅保留内存值并清除旧明文。 */
     init {
-        val keys = listOf("tw_auth_token", "tw_ct0", "ig_cookie", "clash_import")
+        val legacyFallback = ctx.getSharedPreferences("settings_secure_fb", Context.MODE_PRIVATE)
+        val keys = listOf("tw_auth_token", "tw_ct0", "ig_cookie", "clash_import", "manual_proxy")
         for (k in keys) {
-            val plain = sp.getString(k, "") ?: ""
-            if (plain.isNotBlank() && secure.getString(k, "").isNullOrBlank()) {
-                secure.edit().putString(k, plain).apply()
-                when (k) {
-                    "tw_auth_token" -> _twAuthToken = plain
-                    "tw_ct0" -> _twCt0 = plain
-                    "ig_cookie" -> _igCookie = plain
-                    "clash_import" -> _clashImport = plain
+            val store = secure
+            val current = runCatching { store?.getString(k, "") }.getOrNull().orEmpty()
+            if (current.isBlank()) {
+                val legacyValue = runCatching { legacyFallback.getString(k, "") }.getOrNull().orEmpty()
+                    .ifBlank { runCatching { sp.getString(k, "") }.getOrNull().orEmpty() }
+                if (legacyValue.isNotBlank()) {
+                    when (k) {
+                        "tw_auth_token" -> _twAuthToken = legacyValue
+                        "tw_ct0" -> _twCt0 = legacyValue
+                        "ig_cookie" -> _igCookie = legacyValue
+                        "clash_import" -> _clashImport = legacyValue
+                        "manual_proxy" -> _manualProxy = legacyValue
+                    }
+                    putSecret(k, legacyValue)
                 }
             }
-            // 无论迁移与否，旧明文凭据一律清除
+            // Remove any older plaintext fallback/ordinary values after migration or fail-closed load.
+            legacyFallback.edit().remove(k).apply()
             sp.edit().remove(k).apply()
         }
     }
-
-    /** 壁纸舞台：自定义壁纸文件路径（App 私有目录内）；"" = 默认极光色场 */
-    var stageWallpaper: String
-        get() = sp.getString("stage_wallpaper", "") ?: ""
-        set(v) = sp.edit().putString("stage_wallpaper", v).apply()
 
     /** 主题模式："system" / "light" / "dark" */
     var themeMode: String
@@ -270,23 +295,89 @@ class Http(val route: String?) {
         return out.readUtf8()
     }
 
+    private fun requestClient(headers: Map<String, String>): OkHttpClient =
+        if (headers.keys.any { it.equals("Cookie", ignoreCase = true) })
+            client.newBuilder().followRedirects(false).followSslRedirects(false).build()
+        else client
+
     fun getJson(url: String, headers: Map<String, String> = emptyMap()): JSONObject {
         val b = okhttp3.Request.Builder().url(url).header("User-Agent", UA).get()
         headers.forEach { (k, v) -> b.header(k, v) }
-        client.newCall(b.build()).execute().use { resp ->
+        requestClient(headers).newCall(b.build()).execute().use { resp ->
             val body = resp.body ?: throw ExtractError("HTTP ${resp.code}: 空响应")
-            val text = readLimited(body, 32L * 1024 * 1024)
+            val text = readLimited(body, 8L * 1024 * 1024)
             if (!resp.isSuccessful) throw ExtractError("HTTP ${resp.code}")
             return JSONObject(text)
         }
     }
 
-    fun getText(url: String, headers: Map<String, String> = emptyMap()): String {
+    private fun isNonPublicAddress(address: java.net.InetAddress): Boolean {
+        if (address.isAnyLocalAddress || address.isLoopbackAddress || address.isLinkLocalAddress ||
+            address.isSiteLocalAddress || address.isMulticastAddress) return true
+        val bytes = address.address.map { it.toInt() and 0xff }
+        if (address is java.net.Inet6Address && bytes.firstOrNull()?.let { it and 0xfe == 0xfc } == true)
+            return true // IPv6 unique-local fc00::/7
+        if (bytes.size == 4) {
+            val a = bytes[0]; val b = bytes[1]
+            if (a == 0 || a >= 224 || (a == 100 && b in 64..127) ||
+                (a == 192 && b == 0) || (a == 198 && b in 18..19)) return true
+        }
+        return false
+    }
+
+    /** Fetch a user-provided public HTTPS subscription directly (no proxy DNS), with pinned DNS and caps. */
+    fun getPublicHttpsText(rawUrl: String, maxBytes: Long = 1_048_576L): String {
+        var uri = runCatching { java.net.URI(rawUrl.trim()) }.getOrElse {
+            throw ExtractError("订阅 URL 无效")
+        }
+        repeat(4) { redirectIndex ->
+            if (!uri.scheme.equals("https", true) || uri.rawUserInfo != null || uri.host.isNullOrBlank())
+                throw ExtractError("仅支持不含账号信息的 HTTPS 公网订阅链接")
+            val host = uri.host.lowercase().trimEnd('.')
+            if (host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local"))
+                throw ExtractError("不允许访问本地订阅地址")
+            val resolved = try { java.net.InetAddress.getAllByName(host).toList() }
+                catch (_: Exception) { throw ExtractError("订阅域名解析失败") }
+            if (resolved.isEmpty() || resolved.any { isNonPublicAddress(it) })
+                throw ExtractError("订阅地址解析到非公网 IP，已拒绝请求")
+
+            val pinnedDns = object : okhttp3.Dns {
+                override fun lookup(hostname: String): List<java.net.InetAddress> =
+                    if (hostname.equals(host, ignoreCase = true)) resolved else okhttp3.Dns.SYSTEM.lookup(hostname)
+            }
+            // Use explicit direct routing so the destination IP policy cannot be bypassed by a proxy resolving hostnames remotely.
+            val safeClient = Net.client(null).newBuilder().dns(pinnedDns)
+                .followRedirects(false).followSslRedirects(false)
+                .callTimeout(15, TimeUnit.SECONDS).build()
+            val request = okhttp3.Request.Builder().url(uri.toString())
+                .header("User-Agent", UA).header("Accept", "text/plain, application/yaml, */*").get().build()
+            safeClient.newCall(request).execute().use { response ->
+                if (response.code in 300..399) {
+                    if (redirectIndex == 3) throw ExtractError("订阅重定向次数过多")
+                    val location = response.header("Location") ?: throw ExtractError("订阅重定向缺少目标地址")
+                    val next = uri.resolve(location)
+                    if (!next.scheme.equals("https", true)) throw ExtractError("订阅不允许降级到 HTTP")
+                    uri = next
+                } else {
+                    val body = response.body ?: throw ExtractError("订阅响应为空")
+                    if (!response.isSuccessful) throw ExtractError("订阅 HTTP ${response.code}")
+                    return readLimited(body, maxBytes)
+                }
+            }
+        }
+        throw ExtractError("订阅请求失败")
+    }
+
+    fun getText(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        maxBytes: Long = 32L * 1024 * 1024,
+    ): String {
         val b = okhttp3.Request.Builder().url(url).header("User-Agent", UA).get()
         headers.forEach { (k, v) -> b.header(k, v) }
-        client.newCall(b.build()).execute().use { resp ->
+        requestClient(headers).newCall(b.build()).execute().use { resp ->
             val body = resp.body ?: return ""
-            val text = readLimited(body, 32L * 1024 * 1024)
+            val text = readLimited(body, maxBytes)
             if (!resp.isSuccessful) throw ExtractError("HTTP ${resp.code}")
             return text
         }
@@ -299,7 +390,7 @@ class Http(val route: String?) {
 
 /** OkHttp 客户端工厂：按路由构建并缓存复用（连接池/TLS 会话跨请求共享——
  *  Coil callFactory 每张图都来取 client，不缓存则每张图都新建 OkHttpClient 全握手，头像加载巨慢）。
- *  路由统一经 ProxyUrl 解析，支持 http/https/socks5(h)、user:pass@ 认证（HTTP 代理）、IPv6 方括号、缺省端口。 */
+ *  路由统一经 ProxyUrl 解析，支持 HTTP/SOCKS5、HTTP 代理认证、IPv6 方括号与缺省端口。 */
 object Net {
     private val clients = java.util.concurrent.ConcurrentHashMap<String, OkHttpClient>()
 
@@ -309,16 +400,22 @@ object Net {
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(30, TimeUnit.SECONDS)
                 .writeTimeout(30, TimeUnit.SECONDS)
-            val p = ProxyUrl.parse(route)
-            if (p != null) {
+                .callTimeout(35, TimeUnit.SECONDS)
+            val p = if (route == null) null else
+                ProxyUrl.parse(route) ?: throw IllegalArgumentException("代理地址格式无效")
+            if (p == null) {
+                // Null route means explicitly direct; never inherit the device ProxySelector.
+                b.proxy(Proxy.NO_PROXY)
+            } else {
                 b.proxy(Proxy(
                     if (p.isSocks) Proxy.Type.SOCKS else Proxy.Type.HTTP,
                     InetSocketAddress(p.host, p.port)))
-                // HTTP 代理认证（407 质询时附加 Proxy-Authorization）；SOCKS5 认证 Java Proxy 层不支持
+                // HTTP proxy authentication is supported via 407 challenge. Java Proxy has no SOCKS5 auth.
                 if (p.user.isNotBlank() && !p.isSocks) {
                     val cred = okhttp3.Credentials.basic(p.user, p.pass)
                     b.proxyAuthenticator { _, resp ->
-                        resp.request.newBuilder()
+                        if (resp.request.header("Proxy-Authorization") != null) null
+                        else resp.request.newBuilder()
                             .header("Proxy-Authorization", cred).build()
                     }
                 }
@@ -331,6 +428,7 @@ object Net {
         val client = client(route).newBuilder()
             .connectTimeout(timeoutSec, TimeUnit.SECONDS)
             .readTimeout(timeoutSec, TimeUnit.SECONDS)
+            .callTimeout(timeoutSec + 1, TimeUnit.SECONDS)
             .build()
         val req = okhttp3.Request.Builder().url(url)
             .header("User-Agent", Http.UA).get().build()
@@ -338,8 +436,7 @@ object Net {
         return try {
             client.newCall(req).execute().use { resp ->
                 resp.body?.close()
-                if (resp.code >= 500) null
-                else (System.nanoTime() - t0) / 1e6
+                if (resp.code == 204) (System.nanoTime() - t0) / 1e6 else null
             }
         } catch (e: Exception) {
             null
@@ -347,16 +444,18 @@ object Net {
     }
 
     /** 经路由测吞吐（限时截断），返回 Mbps。
-     *  主测速源 speed.cloudflare.com 在部分网络下被间歇性阻断（204 小请求能过、大文件 0 字节），
-     *  颗粒无收时自动换备用源重试一次，避免评分被单次阻断清零。 */
+     *  主测速源 speed.cloudflare.com 在部分网络下被间歇性阻断时，改用 HTTPS 备用源重测，
+     *  不为测速放宽应用明文流量策略。 */
     fun throughput(route: String?, budgetMs: Long = 5000L): Double {
         val primary = downloadThru(route, "https://speed.cloudflare.com/__down?bytes=10485760", budgetMs)
         if (primary > 0) return primary
-        return downloadThru(route, "http://cachefly.cachefly.net/10mb.test", budgetMs)
+        return downloadThru(route, "https://proof.ovh.net/files/10Mb.dat", budgetMs)
     }
 
     private fun downloadThru(route: String?, url: String, budgetMs: Long): Double {
-        val client = client(route)
+        val client = client(route).newBuilder()
+            .callTimeout(budgetMs + 2_000L, TimeUnit.MILLISECONDS)
+            .build()
         val req = okhttp3.Request.Builder()
             .url(url)
             .header("User-Agent", Http.UA).get().build()

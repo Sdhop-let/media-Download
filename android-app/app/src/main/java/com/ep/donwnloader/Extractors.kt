@@ -38,10 +38,13 @@ class ExtractError(msg: String) : Exception(msg)
 // ---------------- URL 识别 ----------------
 
 object Extractors {
-    private val TW_STATUS = Regex("(?:twitter\\.com|x\\.com)/([A-Za-z0-9_]{1,15})/status(?:es)?/(\\d+)", RegexOption.IGNORE_CASE)
-    private val TW_STATUS_I = Regex("(?:twitter\\.com|x\\.com)/i/web?/status/(\\d+)", RegexOption.IGNORE_CASE)
-    private val IG_POST = Regex("instagram\\.com/(?:[^/?#]+/)?(?:p|reel|reels|tv)/([\\w-]+)", RegexOption.IGNORE_CASE)
-    private val BSKY_POST = Regex("bsky\\.app/profile/([\\w.\\-]+)/post/([a-z0-9]+)", RegexOption.IGNORE_CASE)
+    private val TW_STATUS_PATH = Regex("^/([A-Za-z0-9_]{1,15})/status(?:es)?/(\\d+)/?$", RegexOption.IGNORE_CASE)
+    private val TW_STATUS_I_PATH = Regex("^/i/(?:web/)?status/(\\d+)/?$", RegexOption.IGNORE_CASE)
+    private val IG_POST_PATH = Regex("^/(?:[^/?#]+/)?(p|reel|reels|tv)/([\\w-]+)/?$", RegexOption.IGNORE_CASE)
+    private val BSKY_POST_PATH = Regex("^/profile/([\\w.\\-]+)/post/([a-z0-9]+)/?$", RegexOption.IGNORE_CASE)
+
+    private fun acceptedHost(host: String, vararg domains: String): Boolean =
+        host.lowercase() in domains
 
     private val TW_RESERVED = setOf("i", "home", "explore", "notifications", "messages", "settings",
         "search", "intent", "compose", "hashtag", "privacy", "tos", "login", "register",
@@ -50,46 +53,64 @@ object Extractors {
         "direct", "about", "developer", "legal", "graphql", "api")
 
     fun detect(rawUrl: String): Detected? {
-        val url = rawUrl.trim()
-        TW_STATUS.find(url)?.let { m ->
-            val (h, tid) = m.destructured
-            return Detected("twitter", "post", h, tid, "https://x.com/$h/status/$tid")
+        val raw = rawUrl.trim()
+        if (raw.isEmpty()) return null
+        val candidate = when {
+            raw.startsWith("http://", true) || raw.startsWith("https://", true) -> raw
+            raw.contains("://") -> return null
+            else -> "https://$raw"
         }
-        TW_STATUS_I.find(url)?.let { m ->
-            return Detected("twitter", "post", null, m.groupValues[1], "https://x.com/i/status/${m.groupValues[1]}")
+        val uri = runCatching { java.net.URI(candidate) }.getOrNull() ?: return null
+        if (uri.scheme?.lowercase() !in setOf("http", "https") || uri.rawUserInfo != null) return null
+        val host = uri.host?.lowercase() ?: return null
+        val path = uri.path?.ifBlank { "/" } ?: "/"
+
+        if (acceptedHost(host, "x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com")) {
+            TW_STATUS_PATH.matchEntire(path)?.let { m ->
+                val h = m.groupValues[1]
+                val tid = m.groupValues[2]
+                return Detected("twitter", "post", h, tid, "https://x.com/$h/status/$tid")
+            }
+            TW_STATUS_I_PATH.matchEntire(path)?.let { m ->
+                val id = m.groupValues[1]
+                return Detected("twitter", "post", null, id, "https://x.com/i/status/$id")
+            }
         }
-        IG_POST.find(url)?.let { m ->
-            return Detected("instagram", "post", null, m.groupValues[1], "https://www.instagram.com/p/${m.groupValues[1]}/")
+        if (acceptedHost(host, "instagram.com", "www.instagram.com")) {
+            IG_POST_PATH.matchEntire(path)?.let { m ->
+                val id = m.groupValues[2]
+                return Detected("instagram", "post", null, id, "https://www.instagram.com/p/$id/")
+            }
         }
-        BSKY_POST.find(url)?.let { m ->
-            val (h, rid) = m.destructured
-            return Detected("bluesky", "post", h, rid, "https://bsky.app/profile/$h/post/$rid")
+        if (acceptedHost(host, "bsky.app")) {
+            BSKY_POST_PATH.matchEntire(path)?.let { m ->
+                val handle = m.groupValues[1]
+                val record = m.groupValues[2]
+                return Detected("bluesky", "post", handle, record,
+                    "https://bsky.app/profile/$handle/post/$record")
+            }
         }
-        // 主页识别
-        val noScheme = url.let { u ->
-            if (u.startsWith("https://", true) || u.startsWith("http://", true)) u.substringAfter("://", u) else u
-        }
-        val host = noScheme.substringBefore('/').removePrefix("www.").lowercase()
-        val path = noScheme.substringAfter('/').substringBefore('?').substringBefore('#').trim('/')
-        val segs = path.split('/').filter { it.isNotBlank() }
+
+        val segs = path.trim('/').split('/').filter { it.isNotBlank() }
         when {
-            host.endsWith("bsky.app") &&
+            acceptedHost(host, "bsky.app") &&
                 segs.size == 2 && segs[0].equals("profile", true) &&
                 Regex("^[\\w.\\-]+$").matches(segs[1]) ->
                 return Detected("bluesky", "profile", segs[1], null, "https://bsky.app/profile/${segs[1]}")
-            segs.size == 1 && path.isNotEmpty() -> {
+            segs.size == 1 && path != "/" -> {
+                val handle = segs[0]
                 when {
-                    host.endsWith("x.com") || host.endsWith("twitter.com") -> {
-                        if (path.lowercase() !in TW_RESERVED && Regex("^[A-Za-z0-9_]{1,15}$").matches(path))
-                            return Detected("twitter", "profile", path, null, "https://x.com/$path")
+                    acceptedHost(host, "x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com") -> {
+                        if (handle.lowercase() !in TW_RESERVED && Regex("^[A-Za-z0-9_]{1,15}$").matches(handle))
+                            return Detected("twitter", "profile", handle, null, "https://x.com/$handle")
                     }
-                    host.endsWith("instagram.com") -> {
-                        if (path.lowercase() !in IG_RESERVED && Regex("^[A-Za-z0-9_.]{1,30}$").matches(path))
-                            return Detected("instagram", "profile", path, null, "https://www.instagram.com/$path/")
+                    acceptedHost(host, "instagram.com", "www.instagram.com") -> {
+                        if (handle.lowercase() !in IG_RESERVED && Regex("^[A-Za-z0-9_.]{1,30}$").matches(handle))
+                            return Detected("instagram", "profile", handle, null, "https://www.instagram.com/$handle/")
                     }
-                    host.endsWith("bsky.app") -> {
-                        if (path.lowercase() != "profile" && Regex("^[\\w.\\-]+$").matches(path))
-                            return Detected("bluesky", "profile", path, null, "https://bsky.app/profile/$path")
+                    acceptedHost(host, "bsky.app") -> {
+                        if (handle.lowercase() != "profile" && Regex("^[\\w.\\-]+$").matches(handle))
+                            return Detected("bluesky", "profile", handle, null, "https://bsky.app/profile/$handle")
                     }
                 }
             }

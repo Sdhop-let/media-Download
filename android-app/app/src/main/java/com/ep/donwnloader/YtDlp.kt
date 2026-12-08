@@ -80,14 +80,16 @@ object YtDlp {
                 line(".twitter.com", "ct0", Store.prefs.twCt0.trim())
             }
             "instagram" -> {
-                val sid = Store.prefs.igCookie.trim()
-                    .removePrefix("sessionid=").substringBefore(';').trim()
+                val sid = Store.prefs.igCookie.split(';')
+                    .asSequence().map { it.trim() }
+                    .firstOrNull { it.startsWith("sessionid=", ignoreCase = true) }
+                    ?.substringAfter('=')?.trim().orEmpty()
                 if (sid.isBlank()) return null
                 line(".instagram.com", "sessionid", sid)
             }
             else -> return null
         }
-        val f = File(Store.appContext.cacheDir, "yt_cookies_$platform.txt")
+        val f = File.createTempFile("yt_cookies_${platform}_", ".txt", Store.appContext.cacheDir)
         f.writeText(lines.joinToString("\n") + "\n")
         return f
     }

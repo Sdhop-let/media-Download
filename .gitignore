@@ -1,6 +1,9 @@
 # ===== Android / Gradle =====
 .gradle/
 build/
+android-app/.gradle-home/
+android-app/.android/
+android-app/build-ep-test/
 .kotlin/
 captures/
 .externalNativeBuild/
@@ -36,6 +39,9 @@ google-services.json
 __pycache__/
 *.py[cod]
 *$py.class
+
+# ===== Local tooling caches =====
+.npm-cache/
 
 # ===== Project specific =====
 # 本机调试产生的临时截图 / 日志

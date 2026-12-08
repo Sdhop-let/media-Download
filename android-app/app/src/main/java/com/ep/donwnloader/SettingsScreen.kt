@@ -34,13 +34,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -53,6 +51,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -73,19 +72,14 @@ fun SettingsScreen() {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var maxBsky by remember { mutableStateOf(Store.prefs.maxBskyPosts.toString()) }
-    var autoOpt by remember { mutableStateOf(Store.prefs.autoOptimize) }
-    var interval by remember { mutableStateOf(Store.prefs.intervalMin.toString()) }
+    var maxBskyTouched by remember { mutableStateOf(false) }
+    var accountExpanded by remember { mutableStateOf<String?>(null) }
     var shareAuto by remember { mutableStateOf(Store.prefs.shareAutoDownload) }
     var capsule by remember { mutableStateOf(Store.prefs.capsuleNotify) }
-    var xCookieOpen by remember { mutableStateOf(false) }
-    var igCookieOpen by remember { mutableStateOf(false) }
-    var proxyOptOpen by remember { mutableStateOf(false) }
     var syncPage by remember { mutableStateOf(false) }
     var recycleOpen by remember { mutableStateOf(false) }
     var deletedItems by remember { mutableStateOf(listOf<MediaItem>()) }
     var deletedCnt by remember { mutableStateOf(0) }
-    // 目录卡展开状态（参照 Edqiu 的可展开目录）：同时只展开一组，null = 全收起
-    var openGroup by remember { mutableStateOf<String?>(null) }
     // 更新检测（GitHub Releases）。状态提升到本 composable 而非「关于」分组内——
     // 否则分组滚出屏幕被 LazyColumn 销毁时，正在展示的弹窗会跟着消失。
     val appVersionName = remember {
@@ -108,23 +102,6 @@ fun SettingsScreen() {
     BackHandler(enabled = syncPage) { syncPage = false }
     BackHandler(enabled = recycleOpen) { recycleOpen = false }
 
-    // 壁纸舞台选图（Edqiu L0）：拷贝进应用私有目录再引用，避免 SAF 临时 URI 失效
-    val wallPicker = androidx.activity.compose.rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) scope.launch(Dispatchers.IO) {
-            runCatching {
-                val dst = java.io.File(ctx.filesDir, "stage_wallpaper.jpg")
-                ctx.contentResolver.openInputStream(uri)?.use { input ->
-                    dst.outputStream().use { input.copyTo(it) }
-                } ?: return@launch
-                Store.prefs.stageWallpaper = dst.absolutePath
-                Store.stageWallpaper = dst.absolutePath
-                StageWallpaper.invalidate()
-                Store.tasks.toast.value = "壁纸舞台已更新"
-            }.onFailure { Store.tasks.toast.value = "壁纸保存失败：${it.message}" }
-        }
-    }
-
     if (syncPage) {
         SyncExternalScreen(onBack = { syncPage = false })
         return
@@ -135,20 +112,28 @@ fun SettingsScreen() {
     }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp, 6.dp, 16.dp, 116.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier.fillMaxSize().background(eq().bg),
+        contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item {
-            Text("设置", textAlign = TextAlign.Center,
-                fontWeight = FontWeight.Bold, fontSize = 20.sp,
-                modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 4.dp))
+            CouiCenteredPageHeader(
+                title = "设置",
+                subtitle = "账号、下载与存储偏好",
+                sideWidth = 56.dp,
+                trailing = {
+                    Text("v$appVersionName", fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                        color = eq().faint,
+                        modifier = Modifier.clip(RoundedCornerShape(999.dp)).background(eq().surface2)
+                            .padding(horizontal = 10.dp, vertical = 6.dp))
+                },
+            )
         }
 
-        // ══════════ 分组一：下载 ══════════
+        // 分类首页列出六个系统设置式入口；选中后只渲染对应详情分组。
         item {
-            SettingsDirCard("download", "📥", "下载", "分享 · 通知 · 抓取上限",
-                openKey = openGroup, onToggle = { openGroup = it }) {
+            SettingsDirCard("download", CouiIconType.Download, "下载与分享", "分享直达 · 通知 · 抓取上限",
+) {
                 Column(Modifier.padding(top = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     SwitchRow("分享自动下载",
                         "X / Instagram / Bluesky 分享给本应用即自动进收件箱下载；关闭则只入收件箱",
@@ -174,42 +159,47 @@ fun SettingsScreen() {
                         verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("Bluesky 主页抓取上限", fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            Text("单次抓取主页最新帖子的数量", fontSize = 10.5.sp, lineHeight = 14.sp,
+                            Text("单次抓取主页最新帖子的数量", fontSize = 12.sp, lineHeight = 16.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(top = 1.dp))
                         }
-                        GlassTextField(
+                        CouiTextField(
                             value = maxBsky,
                             onValueChange = {
+                                maxBskyTouched = true
                                 maxBsky = it.filter { ch -> ch.isDigit() }
-                                maxBsky.toIntOrNull()?.let { n -> Store.prefs.maxBskyPosts = n }
+                                maxBsky.toIntOrNull()?.takeIf { n -> n in 10..200 }?.let { Store.prefs.maxBskyPosts = it }
                             },
                             modifier = Modifier.width(84.dp),
                             singleLine = true,
                         )
                     }
+                    if (maxBskyTouched && (maxBsky.toIntOrNull()?.let { it in 10..200 } != true)) {
+                        Text("请输入 10–200 的整数；当前仍使用 ${Store.prefs.maxBskyPosts} 条",
+                            color = ErrColor, fontSize = 11.sp,
+                            modifier = Modifier.padding(top = 2.dp))
+                    }
                 }
             }
         }
 
-        // ══════════ 分组二：账号 ══════════
         item {
-            SettingsDirCard("account", "🔑", "账号", "受限内容 / 主页解析",
-                openKey = openGroup, onToggle = { openGroup = it }) {
+            SettingsDirCard("account", CouiIconType.Account, "账号与登录", "X / Instagram 受限内容凭据",
+) {
                 Column(Modifier.padding(top = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     // X Cookie（可折叠，chevron 动画；副标题随抓取状态刷新）
                     CollapseRow("X / Twitter Cookie",
                         if (Store.prefs.twCookieHeader().isNotBlank()) "已配置 · 受限内容与主页解析用"
-                        else "未配置 · 浏览器登录抓取或手动粘贴", xCookieOpen) {
-                        xCookieOpen = !xCookieOpen
+                        else "未配置 · 浏览器登录抓取或手动粘贴", accountExpanded == "twitter") {
+                        accountExpanded = if (accountExpanded == "twitter") null else "twitter"
                     }
-                    AnimatedVisibility(xCookieOpen, enter = expandVertically() + fadeIn(),
+                    AnimatedVisibility(accountExpanded == "twitter", enter = expandVertically() + fadeIn(),
                         exit = shrinkVertically() + fadeOut()) {
                         Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("推荐：在 App 内嵌浏览器完成登录后自动抓取（含 HttpOnly）；下方手动粘贴保留作兜底",
-                                fontSize = 10.5.sp, lineHeight = 14.sp,
+                                fontSize = 12.sp, lineHeight = 16.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            GlassButton(text = "浏览器登录 X 并自动抓取", kind = ButtonKind.Ghost,
+                            CouiButton(text = "浏览器登录 X 并自动抓取", kind = ButtonKind.Ghost,
                                 modifier = Modifier.fillMaxWidth(),
                                 onClick = {
                                     ctx.startActivity(Intent(ctx, CookieLoginActivity::class.java)
@@ -231,7 +221,7 @@ fun SettingsScreen() {
                                 onValueChange = { twCt0 = it.trim(); Store.prefs.twCt0 = twCt0 },
                             )
                             Text("凭据已加密存储（设备 Keystore），仅本应用可读；默认隐藏，点「显示」查看或编辑明文",
-                                fontSize = 10.sp, lineHeight = 13.sp,
+                                fontSize = 11.sp, lineHeight = 13.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
@@ -239,20 +229,20 @@ fun SettingsScreen() {
                     // Instagram Cookie（可折叠，chevron 动画；副标题随抓取状态刷新）
                     CollapseRow("Instagram Cookie",
                         if (Store.prefs.igCookie.isNotBlank()) "已配置 · 帖子与主页解析用"
-                        else "未配置 · 浏览器登录抓取或手动粘贴", igCookieOpen) {
-                        igCookieOpen = !igCookieOpen
+                        else "未配置 · 浏览器登录抓取或手动粘贴", accountExpanded == "instagram") {
+                        accountExpanded = if (accountExpanded == "instagram") null else "instagram"
                     }
-                    AnimatedVisibility(igCookieOpen, enter = expandVertically() + fadeIn(),
+                    AnimatedVisibility(accountExpanded == "instagram", enter = expandVertically() + fadeIn(),
                         exit = shrinkVertically() + fadeOut()) {
                         Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("推荐：在 App 内嵌浏览器完成登录后自动抓取 Cookie（含 sessionid）；下方手动粘贴保留作兜底",
-                                fontSize = 10.5.sp, lineHeight = 14.sp,
+                                fontSize = 12.sp, lineHeight = 16.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Text("实验性功能：非官方接口，使用 sessionid 抓取可能触发平台风控导致会话失效，请自行评估。",
-                                fontSize = 10.5.sp, lineHeight = 14.sp,
+                                fontSize = 12.sp, lineHeight = 16.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(top = 1.dp))
-                            GlassButton(text = "浏览器登录 Instagram 并自动抓取", kind = ButtonKind.Ghost,
+                            CouiButton(text = "浏览器登录 Instagram 并自动抓取", kind = ButtonKind.Ghost,
                                 modifier = Modifier.fillMaxWidth(),
                                 onClick = {
                                     ctx.startActivity(Intent(ctx, CookieLoginActivity::class.java)
@@ -268,7 +258,7 @@ fun SettingsScreen() {
                                 singleLine = false, minLines = 3,
                             )
                             Text("凭据已加密存储（设备 Keystore），仅本应用可读；默认隐藏，点「显示」查看或编辑明文",
-                                fontSize = 10.sp, lineHeight = 13.sp,
+                                fontSize = 11.sp, lineHeight = 13.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
@@ -276,101 +266,58 @@ fun SettingsScreen() {
             }
         }
 
-        // ══════════ 分组三：网络 ══════════
         item {
-            SettingsDirCard("network", "🌐", "网络", "代理优选 · 测速",
-                openKey = openGroup, onToggle = { openGroup = it }) {
+            SettingsDirCard("storage", CouiIconType.Storage, "素材与存储", "扫描 · 同步 · 回收站",
+) {
                 Column(Modifier.padding(top = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    // 代理优选（开关 + 折叠，chevron 动画）
-                    Row(Modifier.fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { proxyOptOpen = !proxyOptOpen }
-                        .padding(vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text("代理优选", fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            Text("周期复测候选，显著更优时自动切换", fontSize = 10.5.sp, lineHeight = 14.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(top = 1.dp))
-                        }
-                        IosSwitch(checked = autoOpt, onChange = {
-                            autoOpt = it
-                            Store.prefs.autoOptimize = it
-                            Store.prefs.intervalMin = interval.toIntOrNull() ?: 10
-                        }, modifier = Modifier.padding(start = 10.dp))
-                        Chevron(open = proxyOptOpen, modifier = Modifier.padding(start = 8.dp))
-                    }
-                    AnimatedVisibility(proxyOptOpen, enter = expandVertically() + fadeIn(),
-                        exit = shrinkVertically() + fadeOut()) {
-                        Row(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("复测间隔", fontSize = 10.5.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            GlassTextField(
-                                value = interval,
-                                onValueChange = { interval = it.filter { ch -> ch.isDigit() } },
-                                modifier = Modifier.width(64.dp),
-                                singleLine = true,
-                            )
-                            Text("分钟；代理页可导入 Clash 配置参与优选", fontSize = 10.5.sp, lineHeight = 14.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.weight(1f))
-                        }
-                    }
-                    RowDivider()
-                    // 代理详情与测速在独立页面，这里给直达入口
-                    Row(Modifier.fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { Store.selectedTab = 2 }
-                        .padding(vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text("代理详情与测速", fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            Text("候选列表、延迟/吞吐测速、事件日志、Clash 配置导入",
-                                fontSize = 10.5.sp, lineHeight = 14.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(top = 1.dp))
-                        }
-                        Chevron(open = false)
-                    }
-                }
-            }
-        }
-
-        // ══════════ 分组四：素材 ══════════
-        item {
-            SettingsDirCard("storage", "🗂", "素材", "扫描 · 同步 · 回收站",
-                openKey = openGroup, onToggle = { openGroup = it }) {
-                Column(Modifier.padding(top = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        val scope2 = rememberCoroutineScope()
-                        var rescanned by remember { mutableStateOf<Int?>(null) }
-                        var sweepOpen by remember { mutableStateOf(false) }
-                        GlassButton("扫描下载目录", onClick = {
-                            scope2.launch(Dispatchers.IO) { rescanned = Store.tasks.rescanLibrary() }
-                        }, modifier = Modifier.weight(1f))
-                        GlassButton("同步其他目录", onClick = { syncPage = true },
-                            kind = ButtonKind.Ghost, modifier = Modifier.weight(1f))
-                        GlassButton("清理残留", onClick = { sweepOpen = true },
-                            kind = ButtonKind.Ghost, modifier = Modifier.weight(1f))
-                        if (sweepOpen) {
-                            ConfirmDialog("清理残留文件？",
-                                "扫描应用下载目录：删除未登记的孤儿文件与下载残片，并清空遗留的空目录。库内素材与回收站文件不受影响。",
-                                confirmText = "清理",
-                                onConfirm = {
-                                    sweepOpen = false
-                                    scope2.launch(Dispatchers.IO) {
-                                        val (f, d) = MediaFiles.residueSweep()
-                                        Store.tasks.toast.value = "已清理 $f 个残留文件、$d 个空目录"
+                    val scope2 = rememberCoroutineScope()
+                    var rescanned by remember { mutableStateOf<Int?>(null) }
+                    var scanning by remember { mutableStateOf(false) }
+                    var sweepOpen by remember { mutableStateOf(false) }
+                    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            CouiButton(if (scanning) "扫描中…" else "扫描下载目录", onClick = {
+                                if (scanning) return@CouiButton
+                                scanning = true
+                                scope2.launch(Dispatchers.IO) {
+                                    val count = runCatching { Store.tasks.rescanLibrary() }.getOrElse {
+                                        Store.tasks.toast.value = "扫描失败：${it.message ?: "未知错误"}"
+                                        -1
                                     }
-                                },
-                                onDismiss = { sweepOpen = false })
+                                    withContext(Dispatchers.Main) {
+                                        scanning = false
+                                        rescanned = count
+                                        if (count >= 0) Store.tasks.toast.value = if (count > 0)
+                                            "扫描完成：新增登记 $count 项" else "扫描完成：没有需要新增的素材"
+                                    }
+                                }
+                            }, enabled = !scanning, modifier = Modifier.weight(1f))
+                            CouiButton("同步其他目录", onClick = { syncPage = true },
+                                kind = ButtonKind.Ghost, modifier = Modifier.weight(1f))
                         }
+                        CouiButton("清理残留", onClick = { sweepOpen = true },
+                            kind = ButtonKind.Ghost, modifier = Modifier.fillMaxWidth())
+                    }
+                    if (sweepOpen) {
+                        ConfirmDialog("清理残留文件？",
+                            "扫描应用下载目录：删除未登记的孤儿文件与下载残片，并清空遗留的空目录。库内素材与回收站文件不受影响。",
+                            confirmText = "清理",
+                            onConfirm = {
+                                sweepOpen = false
+                                scope2.launch(Dispatchers.IO) {
+                                    val (f, d) = MediaFiles.residueSweep()
+                                    Store.tasks.toast.value = "已清理 $f 个残留文件、$d 个空目录"
+                                }
+                            },
+                            onDismiss = { sweepOpen = false })
+                    }
+                    rescanned?.let { count ->
+                        Text(if (count >= 0) "上次扫描：新增登记 $count 项" else "上次扫描失败",
+                            fontSize = 12.sp, color = if (count >= 0) eq().ok else eq().errText)
                     }
                     Text("扫描仅登记应用下载目录；「同步其他目录」共享引用外部素材（文件留在原位）；「清理残留」清孤儿文件与空目录",
-                        fontSize = 10.5.sp, lineHeight = 14.sp,
+                        fontSize = 12.sp, lineHeight = 16.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(bottom = 4.dp))
                     RowDivider()
@@ -382,7 +329,7 @@ fun SettingsScreen() {
                         verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("回收站（${deletedCnt}）", fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            Text("已删除素材暂存于此，可恢复或彻底清除", fontSize = 10.5.sp, lineHeight = 14.sp,
+                            Text("已删除素材暂存于此，可恢复或彻底清除", fontSize = 12.sp, lineHeight = 16.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(top = 1.dp))
                         }
@@ -392,80 +339,36 @@ fun SettingsScreen() {
             }
         }
 
-        // ══════════ 分组五：外观 ══════════
         item {
-            SettingsDirCard("appearance", "🎨", "外观", "主题 · 强调色 · 壁纸舞台",
-                openKey = openGroup, onToggle = { openGroup = it }) {
+            SettingsDirCard("appearance", CouiIconType.Palette, "外观", "COUI-Kit 浅色界面 · 蓝色强调",
+) {
                 Column(Modifier.padding(top = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    IosSegmented(
-                        options = listOf("跟随系统", "浅色", "深色"),
-                        selected = when (Store.themeMode) { "light" -> 1; "dark" -> 2; else -> 0 },
-                        onSelect = { i ->
-                            val v = when (i) { 1 -> "light"; 2 -> "dark"; else -> "system" }
-                            Store.themeMode = v
-                            Store.prefs.themeMode = v
-                        },
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                    SettingValueRow(
+                        title = "界面主题",
+                        subtitle = "本设计统一使用浅色外观",
+                        value = "浅色",
+                        active = true,
                     )
                     RowDivider()
-                    // 壁纸舞台（Edqiu L0 背景层）：默认极光色场 / 自选图片毛玻璃铺底
-                    Column(Modifier.padding(top = 4.dp, bottom = 2.dp)) {
-                        Text("壁纸舞台", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        Text("玻璃卡片下面的背景层：默认为强调色极光色场，选择图片后以毛玻璃壁纸铺满全局",
-                            fontSize = 10.5.sp, lineHeight = 14.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 1.dp, bottom = 6.dp))
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            GlassButton("默认极光", onClick = {
-                                scope.launch(Dispatchers.IO) {
-                                    runCatching {
-                                        java.io.File(ctx.filesDir, "stage_wallpaper.jpg").delete()
-                                        Store.prefs.stageWallpaper = ""
-                                        Store.stageWallpaper = ""
-                                        StageWallpaper.invalidate()
-                                    }
-                                }
-                            }, kind = if (Store.stageWallpaper.isBlank()) ButtonKind.Primary
-                                else ButtonKind.Ghost, modifier = Modifier.weight(1f))
-                            GlassButton("选择图片", onClick = { wallPicker.launch("image/*") },
-                                kind = if (Store.stageWallpaper.isNotBlank()) ButtonKind.Primary
-                                else ButtonKind.Ghost, modifier = Modifier.weight(1f))
-                        }
-                    }
-                    RowDivider()
-                    // 强调色：Edqiu 同款色板，点选即时换肤（HCT 派生，明暗两套）
-                    Column(Modifier.padding(top = 4.dp, bottom = 2.dp)) {
-                        Text("强调色", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        Text("按钮、选中态与舞台色域随强调色实时变化",
-                            fontSize = 10.5.sp, lineHeight = 14.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 1.dp))
-                        LazyRow(
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            contentPadding = PaddingValues(vertical = 8.dp),
-                        ) {
-                            item {
-                                AccentDot("", "默认", Color(0xFF2F4C8F))
-                            }
-                            AccentPresets.forEach { (hex, name) ->
-                                item {
-                                    AccentDot(hex, name, parseSeedColor(hex))
-                                }
-                            }
-                        }
-                    }
+                    SettingValueRow(
+                        title = "强调色",
+                        subtitle = "用于主操作、选中状态与链接",
+                        value = "●",
+                        active = true,
+                        valueColor = eq().primary,
+                    )
+
                 }
             }
         }
 
-        // ══════════ 分组六：关于 ══════════
         item {
-            SettingsDirCard("about", "ℹ️", "关于", "版本 · 检查更新 · 支持范围",
-                openKey = openGroup, onToggle = { openGroup = it }) {
+            SettingsDirCard("about", CouiIconType.Info, "关于", "版本 · 更新 · 支持范围",
+) {
                 Column(Modifier.padding(top = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Column(Modifier.padding(vertical = 6.dp)) {
                         Text("媒体下载器 Android v$appVersionName", fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                        Text("包名 com.ep.donwnloader", fontSize = 10.5.sp, lineHeight = 14.sp,
+                        Text("包名 com.ep.donwnloader", fontSize = 12.sp, lineHeight = 16.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(top = 1.dp))
                     }
@@ -520,7 +423,7 @@ fun SettingsScreen() {
                     }
                     RowDivider()
                     Text("素材保存于应用专属目录 Android/data/com.ep.donwnloader/files/downloads",
-                        fontSize = 10.5.sp, lineHeight = 14.sp,
+                        fontSize = 12.sp, lineHeight = 16.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(vertical = 6.dp))
                 }
@@ -547,13 +450,13 @@ private fun SettingsNavRow(title: String, subtitle: String, onClick: () -> Unit)
     Row(Modifier.fillMaxWidth()
         .clip(RoundedCornerShape(10.dp))
         .clickable { onClick() }
-        .padding(vertical = 8.dp),
+        .padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-            Text(subtitle, fontSize = 10.5.sp, lineHeight = 14.sp,
+            Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            Text(subtitle, fontSize = 12.sp, lineHeight = 16.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 1.dp))
+                modifier = Modifier.padding(top = 2.dp))
         }
         Chevron(open = false)
     }
@@ -576,11 +479,8 @@ private fun UpdateDialog(
     val rel = release
     val versionOrder = rel?.let { UpdateChecker.compare(it.tag, currentVersion) } ?: 0
     val newer = rel != null && versionOrder > 0
-    AlertDialog(
+    CouiAlertDialog(
         onDismissRequest = { if (!loading) onDismiss() },
-        containerColor = if (c.isDark) Color(0xF20E1830) else Color(0xD4F4F8FE),
-        titleContentColor = c.text,
-        textContentColor = c.text2,
         title = {
             Text(when {
                 loading -> "检测更新"
@@ -630,23 +530,23 @@ private fun UpdateDialog(
         },
         confirmButton = {
             when {
-                loading -> TextButton(onClick = onDismiss) { Text("取消", color = c.faint) }
-                error.isNotBlank() -> TextButton(onClick = onDismiss) { Text("关闭") }
+                loading -> CouiTextButton(onClick = onDismiss) { Text("取消", color = c.faint) }
+                error.isNotBlank() -> CouiTextButton(onClick = onDismiss) { Text("关闭") }
                 else -> {
                     val r = rel
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         // r != null 放最前：newer 已隐含 rel 非空，放后面会被编译器判为冗余条件
                         if (r != null && newer && r.apkUrl.isNotBlank()) {
-                            TextButton(onClick = { Store.openUrl(r.apkUrl) }) {
+                            CouiTextButton(onClick = { Store.openUrl(r.apkUrl) }) {
                                 Text("下载安装包", color = c.primary)
                             }
                             Spacer(Modifier.width(4.dp))
                         }
                         if (r != null) {
-                            TextButton(onClick = { Store.openUrl(r.pageUrl) }) { Text("发布页") }
+                            CouiTextButton(onClick = { Store.openUrl(r.pageUrl) }) { Text("发布页") }
                             Spacer(Modifier.width(4.dp))
                         }
-                        TextButton(onClick = onDismiss) { Text(if (newer) "稍后" else "关闭") }
+                        CouiTextButton(onClick = onDismiss) { Text(if (newer) "稍后" else "关闭") }
                     }
                 }
             }
@@ -660,26 +560,26 @@ private fun CollapseRow(title: String, subtitle: String, open: Boolean, onToggle
     Row(Modifier.fillMaxWidth()
         .clip(RoundedCornerShape(10.dp))
         .clickable { onToggle() }
-        .padding(vertical = 7.dp),
+        .padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-            Text(subtitle, fontSize = 10.5.sp, lineHeight = 14.sp,
+            Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            Text(subtitle, fontSize = 12.sp, lineHeight = 16.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 1.dp))
+                modifier = Modifier.padding(top = 2.dp))
         }
         Chevron(open = open, modifier = Modifier.padding(start = 8.dp))
     }
 }
 
-/** 行间细分隔线（iOS 设置列表语言：左对齐起点由行内 padding 决定，此处通栏淡线）。 */
+/** COUI 设置分组分隔线：使用中性实色，避免透明描边效果。 */
 @Composable
 private fun RowDivider() {
-    Box(Modifier.fillMaxWidth().padding(vertical = 1.dp)
-        .height(1.dp).background(eq().line.copy(alpha = 0.55f)))
+    Box(Modifier.fillMaxWidth().padding(vertical = 3.dp)
+        .height(1.dp).background(eq().line))
 }
 
-/** 开关行：标题 + 说明 + 尾部开关（统一字号体系：13sp / 10.5sp）。 */
+/** 开关行：标题 + 说明 + 尾部开关，统一使用清晰的标题与辅助说明字号。 */
 @Composable
 private fun SwitchRow(
     title: String,
@@ -687,60 +587,94 @@ private fun SwitchRow(
     checked: Boolean,
     onChange: (Boolean) -> Unit,
 ) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 7.dp),
+    Row(Modifier.fillMaxWidth().padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-            Text(subtitle, fontSize = 10.5.sp, lineHeight = 14.sp,
+            Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            Text(subtitle, fontSize = 12.sp, lineHeight = 16.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 1.dp))
+                modifier = Modifier.padding(top = 2.dp))
         }
-        IosSwitch(checked = checked, onChange = onChange, modifier = Modifier.padding(start = 10.dp))
+        CouiSwitch(checked = checked, onChange = onChange, modifier = Modifier.padding(start = 10.dp))
     }
 }
 
-/** 设置目录卡（参照 Edqiu 的「可展开目录」）：整行 = 方形图标底 + 标题 + 副标题 + chevron；
- *  点击整行展开/收起本组设置项（同时只展开一组），展开内容经 AnimatedVisibility 渐显。 */
+@Composable
+private fun SettingValueRow(
+    title: String,
+    subtitle: String,
+    value: String,
+    active: Boolean = false,
+    valueColor: Color? = null,
+) {
+    val c = eq()
+    Row(Modifier.fillMaxWidth().heightIn(min = 58.dp).padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(end = 8.dp)) {
+            Text(title, fontSize = 12.sp, lineHeight = 16.sp, color = c.text, fontWeight = FontWeight.SemiBold)
+            Text(subtitle, fontSize = 11.sp, lineHeight = 15.sp, color = c.faint,
+                modifier = Modifier.padding(top = 2.dp))
+        }
+        Text(value, fontSize = 12.sp, lineHeight = 16.sp,
+            color = valueColor ?: if (active) c.ok else c.faint,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal)
+    }
+}
+
+/** COUI 设置目录卡：首页作为清晰导航项，进入后显示带标题与分隔线的分组表单。 */
 @Composable
 private fun SettingsDirCard(
     key: String,
-    icon: String,
+    icon: CouiIconType,
     title: String,
     subtitle: String,
-    openKey: String?,
-    onToggle: (String) -> Unit,
     content: @Composable () -> Unit,
 ) {
     val c = eq()
-    val open = openKey == key
-    GlassCard {
+    var expanded by remember(key) { mutableStateOf(key == "download") }
+    val open = expanded
+    CouiCard(shape = RoundedCornerShape(21.dp)) {
         Column {
-            Row(Modifier.fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .clickable { onToggle(if (open) "" else key) }
-                .padding(12.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                // 方形图标底（Edqiu 同款：圆角方块 + 主色低透明底 + 细描边）
+            Row(
+                Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Box(
-                    Modifier.size(42.dp)
-                        .clip(RoundedCornerShape(13.dp))
-                        .background(c.primary.copy(alpha = if (c.isDark) 0.22f else 0.10f))
-                        .border(0.5.dp, c.primary.copy(alpha = 0.22f), RoundedCornerShape(13.dp)),
+                    Modifier.size(40.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(when (icon) {
+                            CouiIconType.Download, CouiIconType.Palette -> c.primarySoft
+                            CouiIconType.Account -> Color(0xFFF1EBFF)
+                            CouiIconType.Storage -> Color(0xFFFFF1D6)
+                            CouiIconType.Globe -> Color(0xFFE5F4F0)
+                            else -> c.surface2
+                        }),
                     contentAlignment = Alignment.Center,
-                ) { Text(icon, fontSize = 18.sp) }
+                ) {
+                    TabIcon(icon, when (icon) {
+                        CouiIconType.Download, CouiIconType.Palette -> c.primaryContrast
+                        CouiIconType.Account -> Color(0xFF6639BA)
+                        CouiIconType.Storage -> Color(0xFF8A5200)
+                        CouiIconType.Globe -> Color(0xFF11634F)
+                        else -> c.text2
+                    }, Modifier.size(18.dp))
+                }
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(title, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = c.text)
-                    Text(subtitle, fontSize = 11.5.sp, lineHeight = 15.sp, color = c.faint,
+                    Text(title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = c.text)
+                    Text(subtitle, fontSize = 11.sp, lineHeight = 15.sp, color = c.faint,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(top = 2.dp))
                 }
-                Chevron(open = open, modifier = Modifier.padding(start = 8.dp))
+                TabIcon(CouiIconType.ChevronDown, c.faint,
+                    Modifier.padding(start = 8.dp).size(16.dp).rotate(if (open) 180f else 0f))
             }
-            AnimatedVisibility(open, enter = expandVertically() + fadeIn(),
-                exit = shrinkVertically() + fadeOut()) {
-                Column(Modifier.padding(start = 12.dp, end = 12.dp, bottom = 10.dp)) {
-                    RowDivider()
-                    Spacer(Modifier.height(2.dp))
+            if (open) {
+                RowDivider()
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
                     content()
                 }
             }
@@ -748,17 +682,16 @@ private fun SettingsDirCard(
     }
 }
 
-/** 支持范围小胶囊：fill 底 + 细描边，紧凑字号。 */
+/** 支持范围标签：使用中性实色底，不依赖透明描边区分。 */
 @Composable
 private fun SupportTag(text: String) {
     val c = eq()
-    Text(text, fontSize = 10.5.sp, lineHeight = 13.sp, color = c.text2,
+    Text(text, fontSize = 11.sp, lineHeight = 16.sp, color = c.text2,
         maxLines = 1,
         modifier = Modifier
             .clip(RoundedCornerShape(8.dp))
-            .background(c.fill.copy(alpha = if (c.isDark) 0.9f else 0.72f))
-            .border(0.5.dp, c.rim, RoundedCornerShape(8.dp))
-            .padding(horizontal = 8.dp, vertical = 4.dp))
+            .background(c.surface2)
+            .padding(horizontal = 9.dp, vertical = 5.dp))
 }
 
 /** 同步进度快照：phase=hash 校验指纹 / register 登记（TaskManager.syncExternalDir 回调）。 */
@@ -768,6 +701,7 @@ private data class SyncProgress(val phase: String, val done: Int, val total: Int
 @Composable
 private fun SyncExternalScreen(onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var path by remember { mutableStateOf(Store.prefs.syncDir.ifBlank { "/sdcard/Download" }) }
     var checked by remember { mutableStateOf<String?>(null) }
     var checkedOk by remember { mutableStateOf(false) }
@@ -781,9 +715,13 @@ private fun SyncExternalScreen(onBack: () -> Unit) {
     var confirmRemove by remember { mutableStateOf(false) }
     var pendingCount by remember { mutableStateOf(0) }
 
-    Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(
+        Modifier.fillMaxSize().background(eq().bg)
+            .verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = onBack, contentPadding = PaddingValues(horizontal = 4.dp)) {
+            CouiTextButton(onClick = onBack, contentPadding = PaddingValues(horizontal = 4.dp)) {
                 Text("◂ 返回")
             }
             Text("同步其他目录", textAlign = TextAlign.Center,
@@ -791,10 +729,29 @@ private fun SyncExternalScreen(onBack: () -> Unit) {
                 modifier = Modifier.weight(1f))
             Spacer(Modifier.width(56.dp))
         }
-        GlassCard {
+        CouiCard {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (android.os.Build.VERSION.SDK_INT >= 30 && !android.os.Environment.isExternalStorageManager()) {
+                    CouiCard {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("需要访问公共存储", fontWeight = FontWeight.SemiBold, color = eq().text)
+                            Text("同步普通公共目录需授权“所有文件访问”；其他应用 Android/data 私有目录仍需 Root 权限。",
+                                style = MaterialTheme.typography.bodySmall, color = eq().text2)
+                            CouiButton("打开文件访问授权", kind = ButtonKind.Ghost, onClick = {
+                                runCatching {
+                                    context.startActivity(android.content.Intent(
+                                        android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                        android.net.Uri.parse("package:${context.packageName}")))
+                                }.onFailure {
+                                    runCatching { context.startActivity(android.content.Intent(
+                                        android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
+                                }
+                            }, modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                }
                 Text("目录路径", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                GlassTextField(
+                CouiTextField(
                     value = path,
                     onValueChange = { path = it; checked = null; checkedOk = false; result = null },
                     modifier = Modifier.fillMaxWidth(),
@@ -802,7 +759,7 @@ private fun SyncExternalScreen(onBack: () -> Unit) {
                     singleLine = true,
                 )
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GlassButton("验证目录", onClick = {
+                    CouiButton("验证目录", onClick = {
                         scope.launch(Dispatchers.IO) {
                             checked = try {
                                 val p = Store.tasks.probeExternalDir(path)
@@ -815,7 +772,7 @@ private fun SyncExternalScreen(onBack: () -> Unit) {
                             }
                         }
                     }, enabled = !syncing, modifier = Modifier.weight(1f))
-                    GlassButton("开始同步", onClick = {
+                    CouiButton("开始同步", onClick = {
                         cancelFlag.set(false)
                         scope.launch(Dispatchers.IO) {
                             syncing = true
@@ -847,7 +804,7 @@ private fun SyncExternalScreen(onBack: () -> Unit) {
                         color = if (checkedOk) OkColor else ErrColor)
                 }
                 if (syncing) {
-                    IosProgress(
+                    CouiProgress(
                         pct = progress?.takeIf { it.total > 0 }?.let { it.done.toFloat() / it.total },
                         modifier = Modifier.fillMaxWidth())
                     progress?.let { p ->
@@ -857,7 +814,7 @@ private fun SyncExternalScreen(onBack: () -> Unit) {
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    GlassButton("取消同步", onClick = { cancelFlag.set(true) },
+                    CouiButton("取消同步", onClick = { cancelFlag.set(true) },
                         kind = ButtonKind.Ghost, modifier = Modifier.fillMaxWidth())
                 }
                 result?.let {
@@ -869,7 +826,7 @@ private fun SyncExternalScreen(onBack: () -> Unit) {
                         })
                 }
                 // 目录退订（2026-09-11）：不再需要某目录的素材时，整体解除登记
-                GlassButton("移除该目录登记", onClick = {
+                CouiButton("移除该目录登记", onClick = {
                     scope.launch(Dispatchers.IO) {
                         removing = true
                         pendingCount = runCatching { Store.tasks.countExternalDir(path) }.getOrDefault(0)
@@ -909,15 +866,16 @@ private fun SyncExternalScreen(onBack: () -> Unit) {
 
 // ---------------- 回收站子页 ----------------
 
-/** 主题颜色预设种子（hex, 名称）；"" = 默认深蓝。 */
+/** 主题颜色预设种子（hex, 名称）；空值使用 COUI 默认青绿。 */
 private val AccentPresets = listOf(
     "#B0483C" to "绯红", "#C97A26" to "琥珀", "#2E9E7C" to "青翠", "#0F7FA8" to "湖蓝",
     "#7C5CD6" to "黛紫", "#C25584" to "玫瑰", "#4A5568" to "石墨",
 )
 
 private fun parseSeedColor(hex: String): Color =
-    if (hex.isBlank()) Color(0xFF2F4C8F)
-    else try { Color(android.graphics.Color.parseColor(hex)) } catch (e: Exception) { Color(0xFF2F4C8F) }
+    if (hex.isBlank()) EqTheme.DEFAULT_SEED
+    else try { Color(android.graphics.Color.parseColor(hex)) }
+    catch (e: Exception) { EqTheme.DEFAULT_SEED }
 
 /** 色板圆点：选中描边 + ✓。 */
 @Composable
@@ -942,7 +900,7 @@ private fun AccentDot(hex: String, name: String, color: Color) {
         ) {
             if (selected) Text("✓", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
         }
-        Text(name, fontSize = 10.sp,
+        Text(name, fontSize = 11.sp,
             color = if (selected) c.text else c.text2,
             modifier = Modifier.padding(top = 3.dp), maxLines = 1)
     }
@@ -971,20 +929,20 @@ private fun RecycleBinScreen(onBack: () -> Unit) {
     LaunchedEffect(Unit) { reload() }
     BackHandler(enabled = selectMode) { selectMode = false; selectedIds.clear() }
 
-    Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, top = 2.dp),
+    Column(Modifier.fillMaxSize().background(c.bg)) {
+        Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = onBack, contentPadding = PaddingValues(horizontal = 6.dp)) {
+            CouiTextButton(onClick = onBack, contentPadding = PaddingValues(horizontal = 6.dp)) {
                 Text("◂ 返回")
             }
             Text("回收站", textAlign = TextAlign.Center, fontWeight = FontWeight.Bold,
                 fontSize = 20.sp, modifier = Modifier.weight(1f))
-            TextButton(onClick = { if (items.isNotEmpty()) purgeAllOpen = true },
+            CouiTextButton(onClick = { if (items.isNotEmpty()) purgeAllOpen = true },
                 contentPadding = PaddingValues(horizontal = 6.dp)) {
                 Text("清空", color = if (items.isNotEmpty()) ErrColor else c.faint)
             }
         }
-        GlassCard(Modifier.padding(horizontal = 16.dp)) {
+        CouiCard(Modifier.padding(horizontal = 16.dp)) {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                 Text("${items.size} 项 · 共 ${fmtBytes(totalBytes)}",
                     fontSize = 15.sp, fontWeight = FontWeight.Bold, color = c.text)
@@ -995,16 +953,16 @@ private fun RecycleBinScreen(onBack: () -> Unit) {
         }
         // 批量操作栏（长按进入）
         if (selectMode) {
-            GlassCard(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+            CouiCard(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                 Row(Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Text("已选 ${selectedIds.size} 项", fontSize = 12.5.sp,
                         fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                    TextButton(onClick = {
+                    CouiTextButton(onClick = {
                         selectedIds.clear()
                         items.forEach { selectedIds.add(it.id) }
                     }, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("全选") }
-                    TextButton(onClick = {
+                    CouiTextButton(onClick = {
                         val ids = selectedIds.toList()
                         scope.launch(Dispatchers.IO) {
                             ids.forEach { Store.db.restoreMedia(it) }
@@ -1014,12 +972,12 @@ private fun RecycleBinScreen(onBack: () -> Unit) {
                         selectMode = false
                         selectedIds.clear()
                     }, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("恢复") }
-                    TextButton(onClick = {
+                    CouiTextButton(onClick = {
                         if (selectedIds.isNotEmpty()) purgeBatchOpen = true
                     }, contentPadding = PaddingValues(horizontal = 6.dp)) {
                         Text("彻底删除", color = ErrColor)
                     }
-                    TextButton(onClick = { selectMode = false; selectedIds.clear() },
+                    CouiTextButton(onClick = { selectMode = false; selectedIds.clear() },
                         contentPadding = PaddingValues(horizontal = 6.dp)) { Text("取消") }
                 }
             }
@@ -1033,7 +991,7 @@ private fun RecycleBinScreen(onBack: () -> Unit) {
         } else {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
-                contentPadding = PaddingValues(8.dp, 8.dp, 8.dp, 100.dp),
+                contentPadding = PaddingValues(8.dp, 8.dp, 8.dp, 16.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -1118,7 +1076,7 @@ private fun RecycleBinScreen(onBack: () -> Unit) {
     }
 }
 
-/** 回收站单项详情：玻璃底部弹层（封面 + 信息 + 恢复 / 彻底删除）。 */
+/** 回收站单项详情：COUI 实色底部弹层（封面 + 信息 + 恢复 / 彻底删除）。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun RecycleSheet(m: MediaItem, onDismiss: () -> Unit, onRestore: () -> Unit, onPurge: () -> Unit) {
@@ -1127,7 +1085,7 @@ private fun RecycleSheet(m: MediaItem, onDismiss: () -> Unit, onRestore: () -> U
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = if (c.isDark) Color(0xF20E1830) else Color(0xCDF4F8FE),
+        containerColor = c.surface,
         contentColor = c.text,
         scrimColor = Color(0x66000000),
         dragHandle = {
@@ -1157,8 +1115,8 @@ private fun RecycleSheet(m: MediaItem, onDismiss: () -> Unit, onRestore: () -> U
                 modifier = Modifier.padding(top = 2.dp))
             Spacer(Modifier.height(16.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                GlassButton("恢复到素材库", onClick = onRestore, modifier = Modifier.weight(1f))
-                GlassButton("彻底删除", onClick = onPurge, kind = ButtonKind.Ghost,
+                CouiButton("恢复到素材库", onClick = onRestore, modifier = Modifier.weight(1f))
+                CouiButton("彻底删除", onClick = onPurge, kind = ButtonKind.Ghost,
                     modifier = Modifier.weight(1f))
             }
         }
@@ -1169,19 +1127,15 @@ private fun RecycleSheet(m: MediaItem, onDismiss: () -> Unit, onRestore: () -> U
 @Composable
 private fun ConfirmDialog(title: String, text: String, onConfirm: () -> Unit, onDismiss: () -> Unit,
                           confirmText: String = "确认删除") {
-    val c = eq()
-    AlertDialog(
+    CouiAlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = if (c.isDark) Color(0xF20E1830) else Color(0xD4F4F8FE),
-        titleContentColor = c.text,
-        textContentColor = c.text2,
         title = { Text(title, fontWeight = FontWeight.Bold) },
         text = { Text(text, style = MaterialTheme.typography.bodySmall) },
         confirmButton = {
-            TextButton(onClick = onConfirm) { Text(confirmText, color = ErrColor) }
+            CouiTextButton(onClick = onConfirm) { Text(confirmText, color = ErrColor) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            CouiTextButton(onClick = onDismiss) { Text("取消") }
         },
     )
 }
@@ -1203,7 +1157,7 @@ private fun CookieFieldRow(
     minLines: Int = 1,
 ) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        GlassTextField(
+        CouiTextField(
             value = if (reveal || value.isBlank()) value else COOKIE_MASK,
             onValueChange = onValueChange,
             modifier = Modifier.weight(1f),
@@ -1212,14 +1166,15 @@ private fun CookieFieldRow(
             minLines = minLines,
             enabled = reveal,
         )
-        Text(
-            text = if (reveal) "隐藏" else "显示",
-            fontSize = 11.sp, fontWeight = FontWeight.Medium,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier
-                .clip(RoundedCornerShape(10.dp))
-                .clickable { onReveal() }
-                .padding(horizontal = 10.dp, vertical = 8.dp)
-        )
+        CouiTextButton(
+            onClick = onReveal,
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+        ) {
+            Text(
+                text = if (reveal) "隐藏" else "显示",
+                fontSize = 11.sp, fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
     }
 }

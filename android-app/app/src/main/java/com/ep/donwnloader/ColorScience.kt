@@ -12,16 +12,14 @@ import kotlin.math.roundToInt
 /**
  * 色彩科学桥（Color Output Spec 2025 基座）。
  *
- * 内嵌 material-color-utilities（Google 官方取色库，MIT，Android 12+ 系统莫奈同源）：
+ * 内嵌 material-color-utilities（Google 官方取色库，MIT）：
  * CAM16 / HCT / TonalPalette，位于 io.material.color.utilities 包。
  *
- * 设计原则（保证「取色与应用色差相对值不漂移」）：
- *  1. 单一真源：系统 dynamicColorScheme 给的角色原样使用，不二次派生；
- *  2. 同构派生：自定义令牌从 primary 所在的 TonalPalette 派生——tonal palette
- *     同 hue 定理保证派生色与系统色的色相严格一致，tone 沿规范档位移动；
- *  3. 同空间运算：所有插值/位移在 HCT 空间完成，禁止 sRGB lerp
- *     （sRGB 插值会掉 chroma 且 hue 漂移，黄色系壁纸下尤其明显）；
- *  4. 对比度守恒：关键前景/背景对做 WCAG 校验，不达标自动拉 tone 档。
+ * 设计原则：
+ *  1. 用户选择的强调色是主题派生的唯一种子；
+ *  2. 以 HCT / TonalPalette 建立协调的色阶，保证亮暗模式下层次清晰；
+ *  3. 色彩插值/位移在 HCT 空间完成，避免 sRGB 操作导致色相偏移；
+ *  4. 对比度守恒：关键前景/背景对做 WCAG 校验，不达标自动调整 tone。
  */
 object ColorScience {
 

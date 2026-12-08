@@ -5,7 +5,6 @@ import android.content.ClipboardManager
 import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -26,11 +25,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -42,7 +42,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -50,7 +49,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -64,10 +62,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -88,10 +86,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-// ---------------- 素材库：日期手风琴统一视图 ----------------
-// 2026-09-10 二稿（用户定型）：顶层按下载日期分组（今天/昨天/M月d日），点击组头展开该日的
-// 3 列正方形预览框网格（复用 MediaCell）；分类胶囊（全部/X/IG/Bluesky/Edqiu + 图片/视频）
-// 点击时内容区以淡入+轻微上滑过渡动画切换。胶囊命名 2026-09-10 与用户确认（Instagram 显示为 IG）。
+// ---------------- COUI 素材库：时间网格 / 作者分组 ----------------
+// 页面使用左对齐标题、常驻时间/作者切换、可横向滚动的实色筛选 chips 和不透明列表卡片。
+// 时间视图按下载日期吸顶分组，素材维持 3 列网格；作者视图使用惰性作者/媒体行和分页。
 
 /** 日期手风琴组：按下载日期聚合的媒体（key = LocalDate.toString，组内保持下载时间倒序）。 */
 private data class DayGroup(val key: String, val label: String, val items: List<MediaItem>)
@@ -104,6 +101,22 @@ private fun parseIsoLocalDate(iso: String): LocalDate? {
     }.recoverCatching {
         LocalDateTime.parse(iso.trim().take(19)).atZone(ZoneId.systemDefault()).toLocalDate()
     }.getOrNull()
+}
+
+private fun authorSavedAgo(iso: String): String {
+    val instant = runCatching { Instant.parse(iso) }
+        .recoverCatching {
+            LocalDateTime.parse(iso.trim().replace(" ", "T").take(19))
+                .atZone(ZoneId.systemDefault()).toInstant()
+        }.getOrNull() ?: return "时间未知"
+    val minutes = java.time.Duration.between(instant, Instant.now()).toMinutes().coerceAtLeast(0)
+    return when {
+        minutes < 1 -> "刚刚"
+        minutes < 60 -> "$minutes 分钟前"
+        minutes < 24 * 60 -> "${minutes / 60} 小时前"
+        minutes < 48 * 60 -> "昨天"
+        else -> fmtIso(iso)
+    }
 }
 
 /** 平铺媒体（已按 sortBase 倒序、同帖连续）→ 帖子归并 → 日期分组。
@@ -153,22 +166,33 @@ private fun groupByDownloadDay(rows: List<MediaItem>, sortBase: String = "downlo
         }
 }
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 fun LibraryScreen() {
     // 两级筛选：一级分类入口（来源/分组/类型，点击过渡展开二级选项）；二级为具体选项。
-    var openSection by remember { mutableStateOf<String?>(null) }   // null|"origin"|"group"|"type"
     var group by remember { mutableStateOf("time") }                // 分组方式：time=按下载日期 / author=按作者
     var sortBase by remember { mutableStateOf(Store.prefs.librarySort) }       // 时间视图排序基准：downloaded=下载时间 / posted=发帖时间（持久化）
     var origin by remember { mutableStateOf("") }                   // ''=全部来源；'edqiu'=Edqiu 同步导入
     var platform by remember { mutableStateOf("") }
     var type by remember { mutableStateOf("") }
+    var searchQuery by remember { mutableStateOf("") }
+    var searchOpen by remember { mutableStateOf(false) }
     var mediaItems by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var dayGroups by remember { mutableStateOf<List<DayGroup>>(emptyList()) }
+    var mediaOffset by remember { mutableStateOf(0) }
+    var mediaHasMore by remember { mutableStateOf(false) }
+    var loadingMoreMedia by remember { mutableStateOf(false) }
     // 时间视图已改为「通铺网格 + 吸顶日期」（2026-10-15），不再需要 expandedDays 手风琴状态
     // 作者分组状态
     var authors by remember { mutableStateOf<List<AuthorItem>>(emptyList()) }
+    var authorOffset by remember { mutableStateOf(0) }
+    var authorsHasMore by remember { mutableStateOf(false) }
+    var loadingMoreAuthors by remember { mutableStateOf(false) }
     var expandedAuthorId by remember { mutableStateOf<Long?>(null) }
     var authorMedia by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var authorMediaOffset by remember { mutableStateOf(0) }
+    var authorMediaHasMore by remember { mutableStateOf(false) }
+    var loadingMoreAuthorMedia by remember { mutableStateOf(false) }
     var stats by remember { mutableStateOf(Stats(0, 0, 0, emptyMap())) }
     // 作者统计（2026-09-11 新增）：当前筛选下的作者排行数据 + 弹层开关 + 跨分组跳转待展开作者
     var authorStatRows by remember { mutableStateOf<List<AuthorStatRow>>(emptyList()) }
@@ -191,20 +215,31 @@ fun LibraryScreen() {
     // mediaVersion：媒体入库/恢复/登记时自增（Store），素材库观察到变化立即重查，下载完成无需切页。
     // 筛选条件变化时重置手风琴（默认展开最新一组/收起作者）并置 loading 触发内容区过渡动画；
     // mediaVersion/reload 触发的重查静默刷新（不置 loading，避免下载完成时全屏闪动画）。
-    LaunchedEffect(group, platform, type, origin, sortBase, reload, Store.mediaVersion) {
-        val fk = "$group|$platform|$type|$origin|$sortBase"
+    LaunchedEffect(group, platform, type, origin, sortBase, searchQuery, reload, Store.mediaVersion) {
+        val fk = "$group|$platform|$type|$origin|$sortBase|$searchQuery"
         val filterChanged = fk != lastFilterKey
         lastFilterKey = fk
         if (filterChanged) loading = true
+        mediaOffset = 0
+        mediaHasMore = false
+        loadingMoreMedia = false
+        authorOffset = 0
+        authorsHasMore = false
+        loadingMoreAuthors = false
         withContext(Dispatchers.IO) {
             if (group == "time") {
-                // 2000 条上限（root 直读后 Edqiu 225+ 全量在库；作者列表同理放大到全量）
-                mediaItems = Store.db.listMediaTime(platform, type, "", null, 0, 2000,
+                // 时间视图首批最多 2000 条，列表末尾提供显式加载更多入口。
+                val firstPage = Store.db.listMediaTime(platform, type, searchQuery, null, 0, 2000,
                     origin = origin, sortBase = sortBase)
-                dayGroups = groupByDownloadDay(mediaItems, sortBase)
+                mediaItems = firstPage
+                mediaOffset = firstPage.size
+                mediaHasMore = firstPage.size == 2000
+                dayGroups = groupByDownloadDay(firstPage, sortBase)
             } else {
-                // 旧版 limit=30 只显示前 30 位作者（用户 90+ 位作者只见 20 多的根因），放大为全量
-                authors = Store.db.listAuthors(platform, "", 0, 1000, perAuthor = 0, origin = origin)
+                val firstAuthors = Store.db.listAuthors(platform, searchQuery, 0, 1000, perAuthor = 0, origin = origin)
+                authors = firstAuthors
+                authorOffset = firstAuthors.size
+                authorsHasMore = firstAuthors.size == 1000
             }
             stats = Store.db.stats()
             // 作者统计排行（跟随平台/类型/来源筛选；与 stats 同步刷新，弹层打开即有数据）
@@ -220,11 +255,14 @@ fun LibraryScreen() {
     }
     // 作者分组 · 展开作者的全部作品：作者时间线——按发帖时间从新到旧分组（同发帖时间按 postRowId
     // 稳定序），同帖内保持图片序号顺序；展示为 3 列正方形网格
-    LaunchedEffect(group, expandedAuthorId, platform, type, origin, reload, Store.mediaVersion) {
+    LaunchedEffect(group, expandedAuthorId, platform, type, origin, searchQuery, reload, Store.mediaVersion) {
         val id = expandedAuthorId ?: return@LaunchedEffect
         if (group != "author") return@LaunchedEffect
+        authorMediaOffset = 0
+        authorMediaHasMore = false
+        loadingMoreAuthorMedia = false
         withContext(Dispatchers.IO) {
-            val rows = Store.db.listMediaTime(platform, type, "", id, 0, 2000, origin = origin)
+            val rows = Store.db.listMediaTime(platform, type, searchQuery, id, 0, 300, origin = origin)
             val groups = LinkedHashMap<Long, MutableList<MediaItem>>()
             rows.forEach { m ->
                 groups.getOrPut(m.postRowId) { mutableListOf() }.add(m)
@@ -233,155 +271,223 @@ fun LibraryScreen() {
                 .sortedWith(compareByDescending<List<MediaItem>> { it.first().postTime }
                     .thenByDescending { it.first().postRowId })
                 .flatMap { g -> g.sortedBy { it.mediaIndex } }
+            authorMediaOffset = rows.size
+            authorMediaHasMore = rows.size == 300
         }
     }
 
-    Column(Modifier.fillMaxSize()) {
-        Text("素材库", textAlign = TextAlign.Center,
-            fontWeight = FontWeight.Bold, fontSize = 20.sp,
-            modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 6.dp))
-        // 统计玻璃块：平台项数 / 类型项数
-        GlassCard(Modifier.padding(horizontal = 16.dp)) {
-            Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    StatCell("X", stats.byPlatform["twitter"] ?: 0, Modifier.weight(1f))
-                    StatCell("Instagram", stats.byPlatform["instagram"] ?: 0, Modifier.weight(1f))
-                    StatCell("Bluesky", stats.byPlatform["bluesky"] ?: 0, Modifier.weight(1f))
+    fun loadMoreAuthorMedia() {
+        val id = expandedAuthorId ?: return
+        if (!authorMediaHasMore || loadingMoreAuthorMedia) return
+        loadingMoreAuthorMedia = true
+        val offset = authorMediaOffset
+        Store.scope.launch(Dispatchers.IO) {
+            val page = Store.db.listMediaTime(platform, type, searchQuery, id, offset, 300, origin = origin)
+            val groups = LinkedHashMap<Long, MutableList<MediaItem>>()
+            (authorMedia + page).forEach { media -> groups.getOrPut(media.postRowId) { mutableListOf() }.add(media) }
+            val sorted = groups.values
+                .sortedWith(compareByDescending<List<MediaItem>> { it.first().postTime }
+                    .thenByDescending { it.first().postRowId })
+                .flatMap { it.sortedBy(MediaItem::mediaIndex) }
+            withContext(Dispatchers.Main) {
+                authorMedia = sorted
+                authorMediaOffset += page.size
+                authorMediaHasMore = page.size == 300
+                loadingMoreAuthorMedia = false
+            }
+        }
+    }
+
+    fun loadMoreAuthors() {
+        if (!authorsHasMore || loadingMoreAuthors) return
+        loadingMoreAuthors = true
+        val offset = authorOffset
+        Store.scope.launch(Dispatchers.IO) {
+            val page = Store.db.listAuthors(platform, searchQuery, offset, 1000, perAuthor = 0, origin = origin)
+            withContext(Dispatchers.Main) {
+                authors = authors + page
+                authorOffset += page.size
+                authorsHasMore = page.size == 1000
+                loadingMoreAuthors = false
+            }
+        }
+    }
+
+    fun loadMoreMedia() {
+        if (!mediaHasMore || loadingMoreMedia) return
+        loadingMoreMedia = true
+        val offset = mediaOffset
+        Store.scope.launch(Dispatchers.IO) {
+            val page = Store.db.listMediaTime(platform, type, searchQuery, null, offset, 2000,
+                origin = origin, sortBase = sortBase)
+            withContext(Dispatchers.Main) {
+                mediaItems = mediaItems + page
+                mediaOffset += page.size
+                mediaHasMore = page.size == 2000
+                dayGroups = groupByDownloadDay(mediaItems, sortBase)
+                loadingMoreMedia = false
+            }
+        }
+    }
+
+    Column(
+        Modifier.fillMaxSize()
+            .background(eq().bg)
+            .windowInsetsPadding(WindowInsets.statusBars),
+    ) {
+        if (group == "author") {
+            CouiCenteredPageHeader(
+                title = "作者分组",
+                subtitle = "${authorStatRows.size} 位作者 · ${stats.total} 项素材",
+                sideWidth = 64.dp,
+                leading = {
+                    CouiTextButton(onClick = { group = "time"; loading = true },
+                        contentPadding = PaddingValues(horizontal = 8.dp)) { Text("‹") }
+                },
+            )
+        } else {
+            CouiCenteredPageHeader(
+                "素材库", "${stats.total} 项素材 · ${fmtBytes(stats.bytes)}",
+                sideWidth = 32.dp,
+                trailing = {
+                    Box(Modifier.size(36.dp).clickable {
+                        if (searchOpen) searchQuery = ""
+                        searchOpen = !searchOpen
+                    }, contentAlignment = Alignment.Center) {
+                        TabIcon(CouiIconType.Search, eq().text2, Modifier.size(19.dp))
+                    }
+                },
+            )
+        }
+        if (group == "author") {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("按素材数量排序", color = eq().faint, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                Row(Modifier.clip(CircleShape).background(eq().surface).padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    TabIcon(CouiIconType.Storage, eq().text2, Modifier.size(14.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("最多优先", color = eq().text2, fontSize = 12.sp)
                 }
-                Box(Modifier.padding(vertical = 8.dp).fillMaxWidth().height(1.dp)
-                    .background(eq().line.copy(alpha = 0.55f)))
-                Row(verticalAlignment = Alignment.CenterVertically) {
+            }
+        } else CouiCard(Modifier.padding(horizontal = 16.dp)) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 9.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    StatCell("全部", stats.total, Modifier.weight(1f))
+                    Box(Modifier.width(1.dp).height(30.dp).background(eq().line))
                     StatCell("图片", stats.byType["photo"] ?: 0, Modifier.weight(1f))
+                    Box(Modifier.width(1.dp).height(30.dp).background(eq().line))
                     StatCell("视频", stats.byType["video"] ?: 0, Modifier.weight(1f))
-                    // 作者格可点（2026-09-11）：弹出「作者统计」排行弹层（跟随当前筛选）
-                    StatCell("作者", authorStatRows.size, Modifier.weight(1f),
-                        onClick = { showAuthorStats = true })
+                    Box(Modifier.width(1.dp).height(30.dp).background(eq().line))
+                    StatCell("作者", authorStatRows.size, Modifier.weight(1f)) {
+                        showAuthorStats = true
+                    }
                 }
             }
         }
-        // 两级筛选：排 1 = 一级分类入口（来源/分组/类型，命名 2026-09-10 由 AI 定），
-        // 点击过渡动画展开排 2 的二级选项（同时只展开一个；选中后自动收起）。
-        val originLabel = when {
-            origin == "edqiu" -> "Edqiu"
-            platform == "twitter" -> "X"
-            platform == "instagram" -> "IG"
-            platform == "bluesky" -> "Bluesky"
-            else -> "全部"
-        }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            SectionChip("来源", originLabel, open = openSection == "origin") {
-                openSection = if (openSection == "origin") null else "origin"
-            }
-            SectionChip("分组", if (group == "time") "时间" else "作者",
-                open = openSection == "group") {
-                openSection = if (openSection == "group") null else "group"
-            }
-            SectionChip("类型", when (type) {
-                "photo" -> "图片"; "video" -> "视频"; else -> "全部"
-            }, open = openSection == "type") {
-                openSection = if (openSection == "type") null else "type"
-            }
-        }
-        // 排 2 = 当前展开分类的二级选项（淡入+下滑展开；选中即生效并收起）
-        AnimatedContent(
-            targetState = openSection,
-            transitionSpec = {
-                (fadeIn(tween(220)) + slideInVertically(tween(220)) { -it / 3 }) togetherWith
-                    fadeOut(tween(150))
+        if (group == "time") {
+        CouiSegmented(
+            options = listOf("按时间", "按作者"),
+            selected = if (group == "time") 0 else 1,
+            onSelect = {
+                if (it == 0) {
+                    group = "time"
+                } else {
+                    // 作者设计页不展示来源/类型筛选；清空时间视图中隐藏的筛选，避免列表被隐式过滤。
+                    platform = ""
+                    type = ""
+                    origin = ""
+                    searchQuery = ""
+                    searchOpen = false
+                    group = "author"
+                }
+                loading = true
             },
-            label = "section", modifier = Modifier.animateContentSize(),
-        ) { section ->
-            when (section) {
-                "origin" -> Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilterChip("全部", platform == "" && origin == "") {
-                        platform = ""; origin = ""; loading = true; openSection = null
-                    }
-                    // 平台与「Edqiu」来源互斥：选平台清来源、选来源清平台。
-                    // 否则两维叠加后 chip 标签（originLabel 优先取 origin）与实际筛选不一致，
-                    // 表现为「先点 Edqiu 再点 X」时看着 X 没生效。
-                    FilterChip("X", platform == "twitter") {
-                        platform = "twitter"; origin = ""; loading = true; openSection = null
-                    }
-                    FilterChip("IG", platform == "instagram") {
-                        platform = "instagram"; origin = ""; loading = true; openSection = null
-                    }
-                    FilterChip("Bluesky", platform == "bluesky") {
-                        platform = "bluesky"; origin = ""; loading = true; openSection = null
-                    }
-                    FilterChip("Edqiu", origin == "edqiu") {
-                        platform = ""
-                        origin = if (origin == "edqiu") "" else "edqiu"
-                        loading = true; openSection = null
-                    }
-                }
-                "group" -> Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        FilterChip("时间", group == "time") {
-                            group = "time"; loading = true; openSection = null
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+        )
+        if (searchOpen) {
+            CouiTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                placeholder = "搜索作者或文案",
+                singleLine = true,
+            )
+        }
+        CouiCard(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("来源", modifier = Modifier.width(36.dp), fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium, color = eq().faint)
+                    Row(
+                        Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        CouiFilterChip("全部", platform.isBlank() && origin.isBlank()) {
+                            platform = ""; origin = ""; loading = true
                         }
-                        FilterChip("作者", group == "author") {
-                            group = "author"; loading = true; openSection = null
+                        CouiFilterChip("X", platform == "twitter") {
+                            platform = "twitter"; origin = ""; loading = true
                         }
-                    }
-                    // 时间视图排序基准（2026-09-11 用户拍板增加）：按下载=最近拿到的一批聚最新组；
-                    // 按发帖=推文时间线，老帖沉回原发帖日期，不再挤占最近日期组
-                    if (group == "time") {
-                        Row(Modifier.padding(top = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            FilterChip("按下载时间", sortBase == "downloaded") {
-                                sortBase = "downloaded"; Store.prefs.librarySort = "downloaded"; loading = true
-                            }
-                            FilterChip("按发帖时间", sortBase == "posted") {
-                                sortBase = "posted"; Store.prefs.librarySort = "posted"; loading = true
-                            }
+                        CouiFilterChip("Instagram", platform == "instagram") {
+                            platform = "instagram"; origin = ""; loading = true
+                        }
+                        CouiFilterChip("Bluesky", platform == "bluesky") {
+                            platform = "bluesky"; origin = ""; loading = true
+                        }
+                        CouiFilterChip("Edqiu", origin == "edqiu") {
+                            platform = ""; origin = if (origin == "edqiu") "" else "edqiu"; loading = true
                         }
                     }
                 }
-                "type" -> Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilterChip("全部", type == "") { type = ""; loading = true; openSection = null }
-                    FilterChip("图片", type == "photo") {
-                        type = "photo"; loading = true; openSection = null
-                    }
-                    FilterChip("视频", type == "video") {
-                        type = "video"; loading = true; openSection = null
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("类型", modifier = Modifier.width(36.dp), fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium, color = eq().faint)
+                    Row(
+                        Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        CouiFilterChip("全部", type.isBlank()) { type = ""; loading = true }
+                        CouiFilterChip("图片", type == "photo") { type = "photo"; loading = true }
+                        CouiFilterChip("视频", type == "video") { type = "video"; loading = true }
                     }
                 }
-                else -> Box(Modifier.fillMaxWidth())
             }
+        }
         }
         // 批量删除操作栏（长按进入）
         if (selectMode) {
-            GlassCard(Modifier.padding(horizontal = 16.dp)) {
-                Row(Modifier.padding(horizontal = 10.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Text("已选 ${selectedIds.size} 项", fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                    // 全选范围 = 当前视图已加载的素材：时间视图为全部筛选结果；作者视图为已展开作者的作品。
-                    // 未展开任何作者时无可选内容，按钮置灰，避免「点了没反应」。
+            CouiCard(Modifier.padding(horizontal = 16.dp)) {
+                Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     val selectable = if (group == "time") mediaItems else authorMedia
-                    TextButton(onClick = {
-                        selectedIds.clear()
-                        selectable.forEach { selectedIds.add(it.id) }
-                    }, enabled = selectable.isNotEmpty(),
-                        contentPadding = PaddingValues(horizontal = 6.dp)) { Text("全选") }
-                    TextButton(onClick = {
-                        selectMode = false
-                        selectedIds.clear()
-                    }, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("取消") }
-                    TextButton(onClick = {
-                        val ids = selectedIds.toList()
-                        Store.scope.launch(Dispatchers.IO) {
-                            ids.forEach { Store.db.deleteMedia(it) }
-                            reload++
-                            Store.tasks.toast.value = "已删除 ${ids.size} 项（回收站可恢复）"
-                        }
-                        selectMode = false
-                        selectedIds.clear()
-                    }, contentPadding = PaddingValues(horizontal = 6.dp)) {
-                        Text("删除", color = ErrColor)
+                    Text("已选择 ${selectedIds.size} 项", fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold, color = eq().text)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CouiButton("全选", onClick = {
+                            selectedIds.clear()
+                            selectable.forEach { selectedIds.add(it.id) }
+                        }, enabled = selectable.isNotEmpty(), kind = ButtonKind.Ghost,
+                            modifier = Modifier.weight(1f))
+                        CouiButton("取消", onClick = {
+                            selectMode = false
+                            selectedIds.clear()
+                        }, kind = ButtonKind.Ghost, modifier = Modifier.weight(1f))
+                        CouiButton("删除", onClick = {
+                            val ids = selectedIds.toList()
+                            Store.scope.launch(Dispatchers.IO) {
+                                ids.forEach { Store.db.deleteMedia(it) }
+                                reload++
+                                Store.tasks.toast.value = "已删除 ${ids.size} 项（回收站可恢复）"
+                            }
+                            selectMode = false
+                            selectedIds.clear()
+                        }, enabled = selectedIds.isNotEmpty(), modifier = Modifier.weight(1f))
                     }
                 }
             }
@@ -389,23 +495,43 @@ fun LibraryScreen() {
 
         // 内容：分类/筛选切换过渡动画（淡入 + 轻微上滑）包住 骨架/空态/两种分组手风琴
         AnimatedContent(
-            targetState = "$group|$platform|$type|$origin",
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            targetState = "$group|$platform|$type|$origin|$sortBase|$searchQuery",
             transitionSpec = {
                 (fadeIn(tween(260)) + slideInVertically(tween(260)) { it / 22 }) togetherWith
                     fadeOut(tween(160))
             },
             label = "libFilter",
-        ) { _ ->
+        ) { filterKey ->
+            val showingTime = filterKey.startsWith("time|")
             when {
                 loading -> SkeletonList()
-                group == "time" && dayGroups.isEmpty() ->
+                showingTime && dayGroups.isEmpty() ->
                     EmptyHint(platform.isNotBlank() || type.isNotBlank() || origin.isNotBlank())
-                group == "author" && authors.isEmpty() ->
+                !showingTime && authors.isEmpty() ->
                     EmptyHint(platform.isNotBlank() || type.isNotBlank() || origin.isNotBlank())
-                group == "time" -> StickyGridList(
+                showingTime -> StickyGridList(
                     groups = dayGroups,
+                    sortBase = sortBase,
+                    onToggleSort = {
+                        sortBase = if (sortBase == "downloaded") "posted" else "downloaded"
+                        Store.prefs.librarySort = sortBase
+                    },
+                    onOpenAuthors = {
+                        platform = ""
+                        type = ""
+                        origin = ""
+                        searchQuery = ""
+                        searchOpen = false
+                        group = "author"
+                        loading = true
+                    },
+                    authorCount = stats.authors,
                     selectMode = selectMode,
                     selectedIds = selectedIds,
+                    hasMore = mediaHasMore,
+                    loadingMore = loadingMoreMedia,
+                    onLoadMore = { loadMoreMedia() },
                     onClick = { m ->
                         if (selectMode) {
                             if (m.id in selectedIds) selectedIds.remove(m.id) else selectedIds.add(m.id)
@@ -428,6 +554,12 @@ fun LibraryScreen() {
                     authorMedia = authorMedia,
                     selectMode = selectMode,
                     selectedIds = selectedIds,
+                    authorMediaHasMore = authorMediaHasMore,
+                    loadingMoreAuthorMedia = loadingMoreAuthorMedia,
+                    onLoadMoreAuthorMedia = { loadMoreAuthorMedia() },
+                    authorsHasMore = authorsHasMore,
+                    loadingMoreAuthors = loadingMoreAuthors,
+                    onLoadMoreAuthors = { loadMoreAuthors() },
                     onToggle = { id -> expandedAuthorId = if (expandedAuthorId == id) null else id },
                     onClick = { m ->
                         if (selectMode) {
@@ -463,8 +595,17 @@ fun LibraryScreen() {
             onDismiss = { showAuthorStats = false },
             onOpenAuthor = { id ->
                 showAuthorStats = false
-                if (group == "author") expandedAuthorId = id
-                else { group = "author"; pendingAuthorJump = id }
+                if (group == "author") {
+                    expandedAuthorId = id
+                } else {
+                    platform = ""
+                    type = ""
+                    origin = ""
+                    searchQuery = ""
+                    searchOpen = false
+                    group = "author"
+                    pendingAuthorJump = id
+                }
             },
         )
     }
@@ -557,14 +698,14 @@ fun copyLink(m: MediaItem) {
 /** 骨架屏：日期手风琴加载占位（组头条 + 两张帖子卡），呼吸明暗脉冲与流光进度同节奏。 */
 @Composable
 private fun SkeletonList() {
-    val c = LocalEq.current
+    val c = eq()
     val trans = rememberInfiniteTransition(label = "sk")
     val a by trans.animateFloat(
-        initialValue = 0.30f, targetValue = 0.70f,
+        initialValue = 0.75f, targetValue = 1f,
         animationSpec = infiniteRepeatable(tween(850), RepeatMode.Reverse),
         label = "skA")
     LazyColumn(
-        contentPadding = PaddingValues(12.dp, 2.dp, 12.dp, 100.dp),
+        contentPadding = PaddingValues(12.dp, 4.dp, 12.dp, 16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         item {
@@ -572,9 +713,9 @@ private fun SkeletonList() {
                 .width(120.dp).height(18.dp).clip(RoundedCornerShape(8.dp))
                 .background(c.fill.copy(alpha = a)))
         }
-        items(2) {
-            Box(Modifier.fillMaxWidth().height(136.dp).clip(RoundedCornerShape(24.dp))
-                .background(c.fill.copy(alpha = a)))
+        items(8) {
+            Box(Modifier.fillMaxWidth().height(116.dp).clip(RoundedCornerShape(14.dp))
+                .background(c.surface2.copy(alpha = a)))
         }
     }
 }
@@ -586,94 +727,91 @@ private fun StatCell(label: String, count: Int, modifier: Modifier = Modifier,
     val c = eq()
     Column(modifier.then(if (onClick != null) Modifier.clickable { onClick() } else Modifier),
         horizontalAlignment = Alignment.CenterHorizontally) {
-        Text("$count", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.text)
-        Text(if (onClick != null) "$label ▸" else label,
-            fontSize = 10.5.sp, color = c.faint)
+        Text("$count", fontSize = 18.sp, lineHeight = 22.sp, fontWeight = FontWeight.Bold, color = c.text)
+        Text(if (onClick != null) "$label ›" else label,
+            fontSize = 12.sp, lineHeight = 16.sp, color = c.faint)
     }
 }
 
-/** 等宽筛选胶囊（与下载页同款）。 */
+/** COUI sticky date separator: solid elevated-neutral strip with date and count. */
 @Composable
-private fun RowScope.FilterChip(label: String, selected: Boolean, onClick: () -> Unit) {
+private fun DateStickyHeader(
+    label: String,
+    dateKey: String,
+    count: Int,
+    sortBase: String,
+    onToggleSort: () -> Unit,
+) {
     val c = eq()
-    Box(
-        Modifier
-            .weight(1f)
-            .clip(RoundedCornerShape(100.dp))
-            .then(
-                if (selected) Modifier.background(c.accent)
-                else Modifier.background(
-                    if (c.isDark) Color(0x14FFFFFF) else Color(0x20FFFFFF))
-                    .border(1.dp, c.rim, RoundedCornerShape(100.dp)))
-            .clickable { onClick() }
-            .padding(vertical = 7.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(label, fontSize = 11.sp,
-            color = if (selected) Color.White else c.text2,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1, textAlign = TextAlign.Center)
+    val dateSuffix = runCatching {
+        LocalDate.parse(dateKey).format(DateTimeFormatter.ofPattern("M月d日"))
+    }.getOrDefault("")
+    Column(Modifier.fillMaxWidth().background(c.bg).padding(horizontal = 4.dp, vertical = 4.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("下载日期", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = c.faint,
+                modifier = Modifier.weight(1f))
+            Text(if (sortBase == "downloaded") "↓ 下载时间" else "↓ 发布时间",
+                color = c.primaryContrast, fontSize = 11.sp,
+                modifier = Modifier.clip(RoundedCornerShape(999.dp)).clickable(onClick = onToggleSort)
+                    .padding(horizontal = 8.dp, vertical = 4.dp))
+        }
+        Row(Modifier.fillMaxWidth().padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(if (dateSuffix.isBlank()) label else "$label · $dateSuffix",
+                fontSize = 16.sp, lineHeight = 22.sp, fontWeight = FontWeight.Bold,
+                color = c.text, modifier = Modifier.weight(1f))
+            Text("$count 项", fontSize = 12.sp, color = c.faint)
+        }
     }
 }
 
-/** 吸顶日期分隔条：左「日期 · N 项」胶囊（近不透明玻璃底，滚动内容从其下方穿过不透字）+ 右侧渐隐细线。 */
 @Composable
-private fun DateStickyHeader(label: String, count: Int) {
+private fun AuthorHeader(author: AuthorItem, expanded: Boolean, onToggle: () -> Unit) {
     val c = eq()
+    val avatarBg = when (author.platform) {
+        "instagram" -> Color(0xFFE0EFFF)
+        "bluesky" -> Color(0xFFE5F4F0)
+        "twitter" -> c.surface2
+        else -> Color(0xFFFFF1D6)
+    }
+    val avatarText = when (author.platform) {
+        "instagram" -> c.primaryContrast
+        "bluesky" -> Color(0xFF11634F)
+        "twitter" -> c.text2
+        else -> Color(0xFF8A5200)
+    }
     Row(
-        Modifier.fillMaxWidth().padding(vertical = 2.dp),
+        Modifier.fillMaxWidth().heightIn(min = 68.dp)
+            .clickable(onClick = onToggle)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
-            Modifier.clip(RoundedCornerShape(100.dp))
-                .background(if (c.isDark) Color(0xF20E1830) else Color(0xF2F4F8FE))
-                .border(1.dp, c.rim, RoundedCornerShape(100.dp))
-                .padding(horizontal = 12.dp, vertical = 5.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(label, fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = c.text)
-                Spacer(Modifier.width(6.dp))
-                Text("$count 项", fontSize = 10.5.sp, color = c.faint)
-            }
+        Box(Modifier.size(44.dp).clip(CircleShape).background(avatarBg), contentAlignment = Alignment.Center) {
+            if (author.avatarUrl.isNotBlank()) AsyncImage(
+                model = author.avatarUrl, contentDescription = null,
+                contentScale = ContentScale.Crop, imageLoader = Store.imageLoader,
+                modifier = Modifier.fillMaxSize())
+            else Text(author.handle.take(1).uppercase().ifBlank { "?" },
+                color = avatarText, fontSize = 16.sp, fontWeight = FontWeight.Bold)
         }
-        Spacer(Modifier.width(10.dp))
-        Box(
-            Modifier.weight(1f).height(1.dp)
-                .background(Brush.horizontalGradient(
-                    listOf(c.line.copy(alpha = if (c.isDark) 0.7f else 0.9f), Color.Transparent)))
-        )
-    }
-}
-
-/** 一级分类入口胶囊：「来源 · X ▸」形式——维度名 + 当前生效值 + 旋转箭头；展开时主色高亮。 */
-@Composable
-private fun RowScope.SectionChip(label: String, value: String, open: Boolean, onClick: () -> Unit) {
-    val c = eq()
-    val angle by animateFloatAsState(if (open) 90f else 0f, label = "secArrow")
-    Box(
-        Modifier
-            .weight(1f)
-            .clip(RoundedCornerShape(100.dp))
-            .then(
-                if (open) Modifier.background(c.accent)
-                else Modifier.background(
-                    if (c.isDark) Color(0x14FFFFFF) else Color(0x20FFFFFF))
-                    .border(1.dp, c.rim, RoundedCornerShape(100.dp)))
-            .clickable(onClick = onClick)
-            .padding(vertical = 7.dp),
-        contentAlignment = Alignment.Center,
-    ) {
+        Spacer(Modifier.width(8.dp))
+        Column(Modifier.weight(1f)) {
+            Text("@${author.handle}", fontSize = 14.sp,
+                lineHeight = 19.sp, color = c.text, fontWeight = FontWeight.SemiBold,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("${platName(author.platform)} · 最近保存 ${authorSavedAgo(author.latestTime)}", fontSize = 11.sp,
+                lineHeight = 15.sp, color = c.faint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("$label · $value", fontSize = 11.sp,
-                color = if (open) Color.White else c.text2,
-                fontWeight = FontWeight.SemiBold, maxLines = 1)
-            Text("▸", fontSize = 9.sp,
-                color = if (open) Color.White else c.faint,
-                modifier = Modifier.padding(start = 3.dp).rotate(angle))
+            Text("${author.mediaCount}", fontSize = 16.sp, color = c.text, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.width(2.dp))
+            Text("项", fontSize = 11.sp, color = c.faint)
         }
+        TabIcon(CouiIconType.ChevronRight, c.faint,
+            Modifier.padding(start = 8.dp).size(16.dp).rotate(if (expanded) 90f else 0f))
     }
 }
 
+/** 作者列表：卡片仅承载分组标题，素材行作为同一 LazyColumn 的独立项惰性呈现。 */
 /** 作者手风琴（分组=作者）：作者卡（头像+显示名+@handle·项数+旋转箭头）点击展开/收起；
  *  展开区为该作者作品的 3 列正方形网格（发帖时间倒序、同帖连续、组内序号正序）。 */
 @Composable
@@ -683,78 +821,66 @@ private fun AuthorAccordion(
     authorMedia: List<MediaItem>,
     selectMode: Boolean,
     selectedIds: List<Long>,
+    authorMediaHasMore: Boolean,
+    loadingMoreAuthorMedia: Boolean,
+    onLoadMoreAuthorMedia: () -> Unit,
+    authorsHasMore: Boolean,
+    loadingMoreAuthors: Boolean,
+    onLoadMoreAuthors: () -> Unit,
     onToggle: (Long) -> Unit,
     onClick: (MediaItem) -> Unit,
     onLongClick: (MediaItem) -> Unit,
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(12.dp, 2.dp, 12.dp, 100.dp),
+        contentPadding = PaddingValues(12.dp, 4.dp, 12.dp, 16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        items(authors, key = { it.id }) { a ->
-            val expanded = expandedId == a.id
-            GlassCard(Modifier.animateItem()) {
-                Column {
-                    Row(
-                        Modifier.fillMaxWidth()
-                            .clickable { onToggle(a.id) }
-                            .padding(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(Modifier.size(38.dp).clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.surfaceVariant)) {
-                            if (a.avatarUrl.isNotBlank()) AsyncImage(
-                                model = a.avatarUrl, contentDescription = null,
-                                contentScale = ContentScale.Crop,
-                                imageLoader = Store.imageLoader,
-                                modifier = Modifier.fillMaxSize())
-                            else Text(a.handle.take(1).uppercase().ifBlank { "?" },
-                                modifier = Modifier.align(Alignment.Center),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                fontSize = 14.sp)
-                        }
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(a.name.ifBlank { a.handle },
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Bold, maxLines = 1,
-                                overflow = TextOverflow.Ellipsis)
-                            Text("@${a.handle} · ${a.mediaCount} 项",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = eq().faint,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        Text("▸", fontSize = 13.sp, color = eq().faint,
-                            modifier = Modifier.padding(horizontal = 6.dp)
-                                .rotate(if (expanded) 90f else 0f))
-                    }
-                    if (expanded) {
-                        if (authorMedia.isEmpty()) {
-                            Text("该作者暂无此类素材",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = eq().faint,
-                                modifier = Modifier.padding(start = 12.dp, bottom = 12.dp))
-                        } else {
-                            Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp)) {
-                                authorMedia.chunked(3).forEach { row ->
-                                    Row(Modifier.fillMaxWidth().padding(top = 6.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        row.forEach { m ->
-                                            Box(Modifier.weight(1f)) {
-                                                MediaCell(m,
-                                                    selected = selectMode && m.id in selectedIds,
-                                                    onClick = { onClick(m) },
-                                                    onLongClick = { onLongClick(m) })
-                                            }
-                                        }
-                                        repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
-                                    }
-                                }
-                            }
-                        }
+        authors.forEach { author ->
+            val isExpanded = expandedId == author.id
+            item(key = "author_${author.id}") {
+                CouiCard(Modifier.animateItem()) {
+                    AuthorHeader(author, isExpanded) { onToggle(author.id) }
+                }
+            }
+            if (isExpanded && authorMedia.isEmpty()) {
+                item(key = "author_${author.id}_empty") {
+                    CouiCard {
+                        Text("该作者暂无此类素材", color = eq().faint,
+                            modifier = Modifier.fillMaxWidth().padding(16.dp))
                     }
                 }
+            } else if (isExpanded) {
+                val rows = authorMedia.chunked(3)
+                items(rows.size, key = { index -> "author_${author.id}_media_${rows[index].first().id}" }) { index ->
+                    val row = rows[index]
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        row.forEach { media ->
+                            Box(Modifier.weight(1f)) {
+                                MediaCell(media,
+                                    selected = selectMode && media.id in selectedIds,
+                                    onClick = { onClick(media) },
+                                    onLongClick = { onLongClick(media) })
+                            }
+                        }
+                        repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                    }
+                }
+                if (authorMediaHasMore || loadingMoreAuthorMedia) {
+                    item(key = "author_${author.id}_media_more") {
+                        CouiButton(if (loadingMoreAuthorMedia) "加载中…" else "加载更多素材",
+                            onClick = onLoadMoreAuthorMedia,
+                            enabled = authorMediaHasMore && !loadingMoreAuthorMedia,
+                            kind = ButtonKind.Ghost, modifier = Modifier.fillMaxWidth())
+                    }
+                }
+            }
+        }
+        if (authorsHasMore || loadingMoreAuthors) {
+            item(key = "authors_load_more") {
+                CouiButton(if (loadingMoreAuthors) "加载中…" else "加载更多作者",
+                    onClick = onLoadMoreAuthors, enabled = authorsHasMore && !loadingMoreAuthors,
+                    kind = ButtonKind.Ghost, modifier = Modifier.fillMaxWidth())
             }
         }
     }
@@ -767,35 +893,69 @@ private fun AuthorAccordion(
 @Composable
 private fun StickyGridList(
     groups: List<DayGroup>,
+    sortBase: String,
+    onToggleSort: () -> Unit,
+    onOpenAuthors: () -> Unit,
+    authorCount: Int,
     selectMode: Boolean,
     selectedIds: List<Long>,
+    hasMore: Boolean,
+    loadingMore: Boolean,
+    onLoadMore: () -> Unit,
     onClick: (MediaItem) -> Unit,
     onLongClick: (MediaItem) -> Unit,
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(12.dp, 2.dp, 12.dp, 100.dp),
+        contentPadding = PaddingValues(12.dp, 4.dp, 12.dp, 16.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         groups.forEach { g ->
             stickyHeader(key = "sh_" + g.key) {
-                DateStickyHeader(g.label, g.items.size)
+                DateStickyHeader(g.label, g.key, g.items.size, sortBase, onToggleSort)
             }
-            val rows = g.items.chunked(3)
+            if (g.items.isNotEmpty()) item(key = "feature_${g.key}_${g.items.first().id}") {
+                MediaCell(g.items.first(), tileAspectRatio = 2.05f,
+                    selected = selectMode && g.items.first().id in selectedIds,
+                    onClick = { onClick(g.items.first()) },
+                    onLongClick = { onLongClick(g.items.first()) })
+            }
+            val rows = g.items.drop(1).chunked(2)
             items(rows.size, key = { ri -> "r_${g.key}_${rows[ri].first().id}" }) { ri ->
                 val row = rows[ri]
-                Row(Modifier.fillMaxWidth().animateItem(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    row.forEach { m ->
+                Row(Modifier.fillMaxWidth().animateItem(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    row.forEach { media ->
                         Box(Modifier.weight(1f)) {
-                            MediaCell(m,
-                                selected = selectMode && m.id in selectedIds,
-                                onClick = { onClick(m) },
-                                onLongClick = { onLongClick(m) })
+                            MediaCell(media, selected = selectMode && media.id in selectedIds,
+                                onClick = { onClick(media) }, onLongClick = { onLongClick(media) })
                         }
                     }
-                    repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                    if (row.size == 1) Spacer(Modifier.weight(1f))
                 }
+            }
+        }
+        item(key = "author_directory_entry") {
+            CouiCard(shape = RoundedCornerShape(18.dp)) {
+                Row(Modifier.fillMaxWidth().clickable(onClick = onOpenAuthors).padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(40.dp).clip(CircleShape).background(eq().primarySoft),
+                        contentAlignment = Alignment.Center) {
+                        TabIcon(CouiIconType.Account, eq().primaryContrast, Modifier.size(19.dp))
+                    }
+                    Column(Modifier.weight(1f).padding(start = 10.dp)) {
+                        Text("按作者浏览", color = eq().text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Text("$authorCount 位作者 · 分组查看已保存素材", color = eq().faint,
+                            fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    TabIcon(CouiIconType.ChevronRight, eq().faint, Modifier.size(16.dp))
+                }
+            }
+        }
+        if (hasMore || loadingMore) {
+            item(key = "media_load_more") {
+                CouiButton(if (loadingMore) "加载中…" else "加载更多素材", onClick = onLoadMore,
+                    enabled = hasMore && !loadingMore, kind = ButtonKind.Ghost,
+                    modifier = Modifier.fillMaxWidth())
             }
         }
     }
@@ -846,22 +1006,26 @@ private fun rememberVideoCover(m: MediaItem): File? {
     return state.value
 }
 
-/** 媒体格子：封面（图片用原图，视频用抽帧缩略图）+ 视频角标 + 玻璃描边；支持长按批量选择。 */
+/** 媒体格子：封面（图片用原图，视频用抽帧缩略图）+ 视频角标 + 中性细描边；支持长按批量选择。 */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MediaCell(m: MediaItem, selected: Boolean = false, onClick: () -> Unit,
-              onLongClick: (() -> Unit)? = null) {
+              onLongClick: (() -> Unit)? = null, tileAspectRatio: Float = 1f) {
     val ctx = LocalContext.current
     val c = eq()
     val cover = rememberVideoCover(m)
     Box(
-        Modifier.aspectRatio(1f).clip(RoundedCornerShape(14.dp))
+        Modifier.aspectRatio(tileAspectRatio).clip(RoundedCornerShape(14.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant)
-            .border(1.dp, c.rim, RoundedCornerShape(14.dp))
+            .border(1.dp, c.line, RoundedCornerShape(14.dp))
             .then(
                 if (onLongClick != null)
                     Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick)
-                else Modifier.clickable(onClick = onClick)),
+                else Modifier.clickable(onClick = onClick))
+            .semantics {
+                val kind = if (m.mediaType == "video") "视频" else "图片"
+                contentDescription = "$kind: ${m.authorName.ifBlank { m.handle }}, ${m.postText.take(80)}"
+            },
     ) {
         if (cover != null) {
             AsyncImage(
@@ -901,7 +1065,7 @@ fun MediaCell(m: MediaItem, selected: Boolean = false, onClick: () -> Unit,
     }
 }
 
-/** 素材详情：玻璃底部弹层（封面 + 信息 + 操作）。 */
+/** 素材详情：实色底部弹层（封面 + 信息 + 操作）。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MediaSheet(
@@ -912,17 +1076,17 @@ private fun MediaSheet(
     onCopyLink: () -> Unit,
     onDeleted: () -> Unit,
 ) {
-    val c = LocalEq.current
+    val c = eq()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = if (c.isDark) Color(0xF20E1830) else Color(0xCDF4F8FE),
+        containerColor = c.surface,
         contentColor = c.text,
-        scrimColor = Color(0x66000000),
+        scrimColor = Color.Black.copy(alpha = 0.36f),
         dragHandle = {
             Box(Modifier.padding(top = 10.dp).size(40.dp, 4.dp)
-                .background(if (c.isDark) Color(0xFF3A4A6E) else Color(0xFFC3CDE2), RoundedCornerShape(2.dp)))
+                .background(c.line, RoundedCornerShape(2.dp)))
         },
     ) {
         // 竖版媒体封面曾把弹层撑到超屏（fillMaxWidth+Fit 无高度上限），底部按钮排被推出屏幕
@@ -964,19 +1128,19 @@ private fun MediaSheet(
             Spacer(Modifier.height(16.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (m.mediaType == "video") {
-                    GlassButton("▶ 播放", onClick = onPlay, modifier = Modifier.weight(1f))
+                    CouiButton("▶ 播放", onClick = onPlay, modifier = Modifier.weight(1f))
                 }
-                GlassButton("⤴ 分享", onClick = onShare, modifier = Modifier.weight(1f))
-                GlassButton("↗ 原帖", onClick = { Store.openUrl(m.postUrl) },
+                CouiButton("⤴ 分享", onClick = onShare, modifier = Modifier.weight(1f))
+                CouiButton("↗ 原帖", onClick = { Store.openUrl(m.postUrl) },
                     kind = ButtonKind.Ghost, modifier = Modifier.weight(1f))
             }
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                GlassButton("⧉ 复制链接", onClick = onCopyLink,
+                CouiButton("⧉ 复制链接", onClick = onCopyLink,
                     kind = ButtonKind.Ghost, modifier = Modifier.weight(1f))
-                GlassButton("@ 作者", onClick = { Store.openUrl(m.profileUrl) },
+                CouiButton("@ 作者", onClick = { Store.openUrl(m.profileUrl) },
                     kind = ButtonKind.Ghost, modifier = Modifier.weight(1f))
-                GlassButton("删除", onClick = onDeleted,
+                CouiButton("删除", onClick = onDeleted,
                     kind = ButtonKind.Ghost, modifier = Modifier.weight(1f))
             }
         }
@@ -994,7 +1158,7 @@ private fun AuthorStatsSheet(
     onDismiss: () -> Unit,
     onOpenAuthor: (Long) -> Unit,
 ) {
-    val c = LocalEq.current
+    val c = eq()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val totalItems = rows.sumOf { it.mediaCount }
     val totalBytes = rows.sumOf { it.bytes }
@@ -1002,7 +1166,7 @@ private fun AuthorStatsSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = if (c.isDark) Color(0xF20E1830) else Color(0xCDF4F8FE),
+        containerColor = c.surface,
         contentColor = c.text,
         scrimColor = Color(0x66000000),
         dragHandle = {
@@ -1039,7 +1203,7 @@ private fun AuthorStatsSheet(
 /** 作者统计排行行：头像 + 名字/@handle·图视拆分 + 素材数/容量，下方主色占比条（榜首=满格）。 */
 @Composable
 private fun AuthorStatRowItem(r: AuthorStatRow, maxCount: Int, onClick: () -> Unit) {
-    val c = LocalEq.current
+    val c = eq()
     Column(Modifier.fillMaxWidth()
         .clip(RoundedCornerShape(10.dp))
         .clickable(onClick = onClick)

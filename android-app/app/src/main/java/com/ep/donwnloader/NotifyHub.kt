@@ -23,7 +23,7 @@ object NotifyHub {
     private const val CHANNEL_ID = "download_result"
     private const val NOTIF_ID = 1002
     private val main = Handler(Looper.getMainLooper())
-    private var capsule: View? = null
+    private var capsule = java.lang.ref.WeakReference<View>(null)
 
     /** TaskManager 任务收尾统一入口。 */
     fun onTaskFinished(ctx: Context, t: TaskItem) {
@@ -65,7 +65,11 @@ object NotifyHub {
                 .setStyle(NotificationCompat.BigTextStyle().bigText(text))
                 .setAutoCancel(true)
                 .build()
-            androidx.core.app.NotificationManagerCompat.from(ctx).notify(NOTIF_ID, n)
+            if (androidx.core.content.ContextCompat.checkSelfPermission(
+                    ctx, android.Manifest.permission.POST_NOTIFICATIONS) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                androidx.core.app.NotificationManagerCompat.from(ctx).notify(NOTIF_ID, n)
+            }
         }
     }
 
@@ -85,7 +89,7 @@ object NotifyHub {
                     maxLines = 2
                     gravity = Gravity.CENTER
                     background = GradientDrawable().apply {
-                        setColor(Color.parseColor("#E6172440"))   // 深蓝玻璃，近不透明
+                        setColor(Color.parseColor("#FF00856A"))   // 不透明 COUI 主色结果提示
                         cornerRadius = dp(26).toFloat()
                     }
                     setPadding(dp(20), dp(11), dp(20), dp(11))
@@ -101,20 +105,22 @@ object NotifyHub {
                     PixelFormat.TRANSLUCENT,
                 )
                 lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                lp.y = dp(88)   // 悬浮在导航栏上方，App 内也与底栏胶囊视觉错开
+                lp.y = dp(88)   // 悬浮在导航栏上方
                 wm.addView(tv, lp)
-                capsule = tv
+                capsule = java.lang.ref.WeakReference(tv)
                 tv.animate().alpha(1f).setDuration(180).start()
                 main.postDelayed({ tv.animate().alpha(0f).setDuration(320).start() }, 3200)
                 // 移除不依赖动画 endAction（部分 ROM 不回调 → 窗口永久泄漏），Handler 定时兜底
-                main.postDelayed({ if (capsule === tv) removeCapsule() }, 3550)
+                main.postDelayed({ if (capsule.get() === tv) removeCapsule() }, 3550)
             } catch (_: Exception) { /* 悬浮窗失败静默（系统通知兜底已另行判断） */ }
         }
     }
 
     private fun removeCapsule() {
-        val v = capsule ?: return
-        capsule = null
+        val v = capsule.get()
+        capsule.clear()
+        capsule = java.lang.ref.WeakReference(null)
+        if (v == null) return
         try {
             // 注意：v.parent 是 ViewRootImpl 而非 WindowManager，直接转型恒为 null（会永久泄漏窗口）
             val wm = v.context.getSystemService(Context.WINDOW_SERVICE) as WindowManager

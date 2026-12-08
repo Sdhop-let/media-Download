@@ -1,8 +1,12 @@
 # 任务拆分（Task Breakdown）
 
-> 标记：✅ 完成 / ⬜ 待办。每项均为可独立验证的小任务。
+> **历史流水账，非当前待办/功能真值表**：M6–M10 条目保留当时的实施记录和设备验证结果，其中 UI 主题、图标、布局及部分“待办”已被后续迭代替代。当前实现以 Kotlin/Compose 源码、`docs/HANDOFF.md` 和 `docs/UI_DESIGN.md` 为准；切勿将历史截图或旧功能条目作为当前验收结果。
 
-## M6 Android 端（com.ep.donwnloader，Kotlin + Jetpack Compose）
+## 历史任务流水（2026 年 9–10 月）
+
+> 下方 M6–M10 记录当时的实现过程、实验性功能及真机/模拟器结果，并非当前待办、版本规格或现况清单。当前 Android 页面、主题、包 ID 与构建方式以 `android-app/` 源码和 `docs/HANDOFF.md` / `docs/UI_DESIGN.md` 为准。历史条目可能提及后来撤下的 Liquid Glass、莫奈取色或主题控制，请勿据此判断当前 UI。
+
+### M6 Android 端（com.ep.donwnloader，Kotlin + Jetpack Compose）
 - ✅ T6.1 环境就绪（SDK/AVD/WHPX；下载 Gradle 8.9 → 生成 wrapper；阿里云镜像源）
 - ✅ T6.2 项目骨架（AGP 8.7.3/Kotlin 2.0.21/Compose BOM；中文路径豁免；INTERNET 权限；SEND 分享接入）
 - ✅ T6.3 SQLite 数据层（authors/posts/media/tasks/proxy 表 + UNIQUE 去重 + 时间/作者查询）
@@ -91,6 +95,8 @@
 - 顺带说明：日志里出现的 `/system/bin/app_process64` 崩溃（`DexLoadReporterExtImpl` / `Swordfish` 的 UnsatisfiedLinkError）是 ColorOS 系统组件自身问题，与 App 无关
 
 ## M10 Edqiu 视觉重构 + 外部目录自动监控（2026-10-25，模拟器实测通过）
+
+> 以下 UI 实施记录描述的是旧 Liquid Glass 版本，后续已被 COUI/ColorOS 实色界面全面取代；页面样式应以当前 Android Compose 源码和 `docs/HANDOFF.md` 第 3 节为准。
 ### Bug1 修复：Edqiu 目录「扫描+监控」失效（用户反馈：升级后新素材不入库，扫描+监控是摆设）
 - 根因：外部目录同步此前只有设置页手动入口（syncExternalDir 仅被 SyncExternalScreen 调用），无任何自动触发——属主 App（Edqiu）新下载的文件永远不会自动入库
 - ✅ 启动自动增量登记：Store.init 的 IO 块新增 `tasks.autoSyncExternal()`（读 prefs.syncDir，静默增量登记，异常吞掉只打日志，不打扰用户）
@@ -114,3 +120,13 @@
 - 安全前提：清扫只在目录枚举成功后执行（useApi 过 isDirectory；root 通道 listTree 失败早已抛 UNREACHABLE），存在性判定与登记同源（File.exists / 全量枚举集合），临时不可读不会误判为已删除
 - ✅ ExternalSyncReport 增 stale 字段；设置页结果文案追加「清理失效登记 N」；说明文字补「对方删除的文件同步时自动解除登记（启动与后台周期会自动同步）」
 - ✅ 真机验证（3B161X007XP00000）：覆盖安装后冷启动，logcat `syncExternalDir: 清扫失效登记 216 条（文件已从目录消失）`——用户库中 216 条失效 Edqiu 登记在首次启动自动清扫完成
+
+## M12 当前原生 UI 对齐与功能核查（2026-12-08）
+
+> 本节记录当前界面与功能映射；可运行性以源码/构建验证为准，历史章节仍是时间线，不作为当前视觉规格。
+
+- Compose 原生四项底部导航承载八个设计屏/状态：`DownloadScreen`（首页、任务、多选）、`LibraryScreen`（时间素材库、作者分组）、`ProxyScreen`（代理）、`SettingsScreen`（设置类别/详情）；设计稿状态不是 8 个 Android route。
+- COUI-Kit 当前主界面固定浅色蓝色；设置根为五个手风琴类别，代理在独立底部 tab。旧的 Glass/Monet 深浅主题截图与规范仅属历史。
+- 功能核查修正：全库“全部下载”不再受 300 项列表分页限制且能分批等待活动任务槽位；多选清筛选并保留分页；作者排序/最近保存使用素材数/下载时间；任务计数取数据库状态总数；隐藏筛选切作者视图前清除；BlueSky 上限输入提示范围；代理显示当前线路状态/指标、可编辑复测间隔、测速和清除导入配置。
+- 设计稿“暂停”未伪装为可用操作：当前任务引擎没有暂停 API，任务卡提供真实取消/重试。
+- 验证：` :app:assembleDebug ` 本地构建成功；本次会话无连接的 Android 模拟器/设备，未做设备交互/截图对比。` :app:testDebugUnitTest ` 曾因 Gradle 测试 worker 类加载失败而未完成，不能标记为通过。

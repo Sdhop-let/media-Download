@@ -2,16 +2,13 @@ package com.ep.donwnloader
 
 import java.net.URLEncoder
 
+internal fun formatProxyHost(host: String): String =
+    if (host.contains(':') && !host.startsWith('[')) "[$host]" else host
+
 /** 统一代理链接解析 / 校验 / 规范化。
- *
- *  支持：
- *  - scheme：http:// https:// socks5:// socks5h:// socks://（统一为 http 或 socks5）；
- *    无 scheme 时按 http 处理（requireScheme=true 的场景除外）
- *  - 认证：http://user:pass@host:port（SOCKS5 认证 Java Proxy 不支持，解析通过但连接时忽略）
- *  - IPv6：socks5://[::1]:7890（方括号形式）
- *  - 容错：尾斜杠 / 路径截断、缺省端口补全（http→80、https→443、socks5→1080）、包裹引号、首尾空白
- *
- *  解析失败返回 null——调用方必须给出明确错误提示，不再静默丢弃。 */
+ * 支持 HTTP 与 SOCKS5 代理、IPv6 方括号地址和可选认证；认证地址仅允许 HTTP 代理使用。
+ * 无 scheme 时按 HTTP 处理（requireScheme=true 的订阅行除外）。
+ * 解析失败返回 null——调用方必须给出明确错误提示，不再静默丢弃。 */
 object ProxyUrl {
 
     data class Parsed(
@@ -26,27 +23,48 @@ object ProxyUrl {
         val isSocks: Boolean get() = scheme == "socks5"
 
         /** 对外展示（不泄露认证信息）。 */
-        fun display(): String = "$scheme://$host:$port"
+        fun display(): String = "$scheme://${formatProxyHost(host)}:$port"
 
         /** 完整链接（含 URL 编码后的认证，仅用于实际连接）。 */
         fun url(): String {
             if (user.isBlank()) return display()
             val cred = buildString {
-                append(URLEncoder.encode(user, "UTF-8"))
-                if (pass.isNotBlank()) append(":").append(URLEncoder.encode(pass, "UTF-8"))
+                append(URLEncoder.encode(user, "UTF-8").replace("+", "%20"))
+                if (pass.isNotBlank()) append(":").append(URLEncoder.encode(pass, "UTF-8").replace("+", "%20"))
             }
-            return "$scheme://$cred@$host:$port"
+            return "$scheme://$cred@${formatProxyHost(host)}:$port"
         }
     }
 
     private val SCHEME_RE = Regex("^([A-Za-z][A-Za-z0-9+.-]*)://")
     private val SUPPORTED = mapOf(
-        "http" to "http", "https" to "http",
+        "http" to "http",
         "socks5" to "socks5", "socks5h" to "socks5", "socks" to "socks5",
     )
-    private val DEFAULT_PORTS = mapOf("http" to 80, "https" to 443, "socks5" to 1080)
+    private val DEFAULT_PORTS = mapOf("http" to 80, "socks5" to 1080)
+    private val URI_CREDENTIALS = Regex("(?i)\\b(https?|socks5h?|socks)://[^\\s/]*@")
+    private val BARE_CREDENTIALS = Regex("(?<![\\w./-])[^@\\s/:]+:[^@\\s/]*@(?=[^/\\s]+:\\d+)")
 
-    const val HINT = "示例：http://127.0.0.1:7897 · socks5://1.2.3.4:1080 · http://user:pass@host:port · IPv6 用 [::1]:7890"
+    /** Mask proxy userinfo in editable UI while preserving text/cursor offsets. */
+    fun maskCredentials(value: String): String {
+        val scheme = SCHEME_RE.find(value)
+        val start = scheme?.range?.last?.plus(1) ?: 0
+        val at = value.lastIndexOf('@')
+        if (at <= start) return value
+        return buildString(value.length) {
+            append(value, 0, start)
+            repeat(at - start) { append('•') }
+            append(value, at, value.length)
+        }
+    }
+
+    /** Strip proxy userinfo before a URI is persisted in logs or displayed as an error. */
+    fun redact(value: String): String = BARE_CREDENTIALS.replace(
+        URI_CREDENTIALS.replace(value) { "${it.groupValues[1]}://[credentials]@" },
+        "[credentials]@"
+    )
+
+    const val HINT = "示例：http://127.0.0.1:7897 · socks5://1.2.3.4:1080 · 认证信息请单独保管并正确 URL 编码 · IPv6 用 [::1]:7890"
 
     /**
      * @param requireScheme true 时无 scheme 直接判无效（用于逐行解析订阅 / 配置，
@@ -72,8 +90,11 @@ object ProxyUrl {
             val cred = rest.substring(0, at)
             rest = rest.substring(at + 1)
             val ci = cred.indexOf(':')
-            if (ci >= 0) { user = cred.substring(0, ci); pass = cred.substring(ci + 1) }
-            else user = cred
+            fun decode(part: String): String = runCatching {
+                java.net.URLDecoder.decode(part.replace("+", "%2B"), "UTF-8")
+            }.getOrDefault(part)
+            if (ci >= 0) { user = decode(cred.substring(0, ci)); pass = decode(cred.substring(ci + 1)) }
+            else user = decode(cred)
         }
 
         // host / port：IPv6 方括号优先，普通 host:port 用最后一个冒号拆
@@ -91,6 +112,7 @@ object ProxyUrl {
             else { host = rest; port = null }
         }
         if (host.isBlank()) return null
+        if (scheme == "socks5" && user.isNotBlank()) return null
         val p = port ?: DEFAULT_PORTS[scheme] ?: return null
         if (p !in 1..65535) return null
         return Parsed(scheme, host, p, user.trim(), pass, rawScheme)

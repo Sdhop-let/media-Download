@@ -1,12 +1,12 @@
-# 媒体下载器 · 桌面图标设计方案（ICON_DESIGN）
+# 媒体下载器 · 桌面图标方案档案（ICON_DESIGN）
 
-> 版本 v1.1 · 2026-09-07 · 适用 Android v1.1+（com.ep.donwnloader）
-> **状态：已落地并真机验证 ✅**（方案 A 已实现，实机特写见 [icon-on-device.png](icon-on-device.png)，2026-09-07 OPPO PLK110 实测）
-> 配套视觉稿：[icon-design.svg](icon-design.svg) · 设计系统依据：[HANDOFF.md](HANDOFF.md) §3
+> **状态：旧版提案档案，不是当前资源规范。**下方方案 A 的 Liquid Glass、莫奈渐变和三平台色点不是当前桌面图标的实现，不要按本文旧稿重制当前 launcher icon。
+> 当前实现见 `android-app/app/src/main/res/drawable/ic_launcher_background.xml`（实色 `#00856A` 青绿背景）、`ic_launcher_foreground.xml`（白色下载箭头与托盘）和 `ic_launcher_monochrome.xml`；`mipmap-anydpi-v26/ic_launcher*.xml` 与 Manifest 已引用 adaptive / monochrome 图标资源。
+> 本文保留 2026-09-07 的设计讨论与实机历史记录，配套历史视觉稿：[icon-design.svg](icon-design.svg)。
 
 ---
 
-## 1. 设计定位
+## 1. 历史提案设计定位
 
 图标是 app 内设计系统 **「iOS 26 Liquid Glass × 莫奈深蓝」** 在桌面的第一张名片：
 玻璃卡片浮在极光渐变上 → 桌面上即"玻璃图形浮在莫奈蓝渐变上"。
@@ -74,27 +74,16 @@
 
 图标下显示名沿用 `strings.xml` 的 **「媒体下载器」**，与图标语义（下载 + 媒体托盘）互为印证，不改。
 
-## 4. 落地清单（minSdk 26，零 legacy PNG）
+## 4. 当前 launcher 资源实现（源码事实）
 
-```
-res/
-├─ drawable/ic_launcher_background.xml    # vector 108×108：渐变 + 光斑 + 高光带
-├─ drawable/ic_launcher_foreground.xml    # vector 108×108：箭头 + 托盘 + 三点
-├─ drawable/ic_launcher_monochrome.xml    # vector 108×108：描边版（箭头 + 托盘）
-└─ mipmap-anydpi-v26/
-   ├─ ic_launcher.xml                     # background/foreground/monochrome 三引用
-   └─ ic_launcher_round.xml               # 同上
-AndroidManifest.xml：
-   android:icon="@mipmap/ic_launcher"
-   android:roundIcon="@mipmap/ic_launcher_round"
-```
+当前仓库资源：
 
-注意：
-- `<gradient>` vector 属性 API 24+ 支持，minSdk 26 无兼容问题。
-- 现状 Manifest **没有** `android:icon`，res 无 mipmap——当前桌面是系统默认占位图，本方案落地即修复。
-- 三平台色点在 monochrome 层省略（单色模式下无意义），托盘保留描边维持"容器"意象。
+- `android-app/app/src/main/res/drawable/ic_launcher_background.xml`：108dp 实色 `#00856A` 青绿底。
+- `android-app/app/src/main/res/drawable/ic_launcher_foreground.xml`：白色下载箭头与托盘轮廓，没有三平台点或玻璃效果。
+- `android-app/app/src/main/res/drawable/ic_launcher_monochrome.xml`：Android 13+ 单色层。
+- `android-app/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml` 与 `ic_launcher_round.xml`：引用背景、前景和单色层；`AndroidManifest.xml` 已引用这些 launcher 资源。
 
-## 5. 验收标准
+## 5. 历史提案验收标准（非当前截图验收）
 
 1. 桌面 96–192px：一眼读出"下载"动作；三色点可辨。
 2. 48px：箭头 + 托盘轮廓完整，无断笔画。

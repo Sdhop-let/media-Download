@@ -56,6 +56,7 @@ class CookieLoginActivity : ComponentActivity() {
     private var webView: WebView? = null
     private var statusText: TextView? = null
     private var statusDot: View? = null
+    private var statusPill: TextView? = null
     private var topBar: LinearLayout? = null
     private var bottomBar: FrameLayout? = null
     private var done = false
@@ -90,21 +91,25 @@ class CookieLoginActivity : ComponentActivity() {
     private fun dp(v: Int): Int = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
-    private fun primary() = if (dark) Color.parseColor("#85B7EB") else Color.parseColor("#185FA5")
-    private fun okColor() = Color.parseColor("#2E9E5B")
-    private fun bg() = if (dark) Color.parseColor("#121316") else Color.WHITE
-    private fun textMain() = if (dark) Color.parseColor("#E6E8EC") else Color.parseColor("#17181C")
-    private fun textFaint() = if (dark) Color.parseColor("#8A8D94") else Color.parseColor("#9AA0A8")
+    // COUI/ColorOS neutral surfaces with the app's default green accent.
+    private fun primary() = if (dark) Color.parseColor("#57B89E") else Color.parseColor("#00856A")
+    private fun okColor() = if (dark) Color.parseColor("#57B89E") else Color.parseColor("#00856A")
+    private fun bg() = if (dark) Color.parseColor("#101113") else Color.parseColor("#F5F6F8")
+    private fun surface() = if (dark) Color.parseColor("#1D1E21") else Color.WHITE
+    private fun surfaceVariant() = if (dark) Color.parseColor("#282A2E") else Color.parseColor("#EFF1F3")
+    private fun textMain() = if (dark) Color.parseColor("#F3F4F5") else Color.parseColor("#17191B")
+    private fun textFaint() = if (dark) Color.parseColor("#9A9DA3") else Color.parseColor("#72777E")
 
     private fun pill(text: String, color: Int, radiusDp: Float = 100f): TextView {
         return TextView(this).apply {
             this.text = text
-            setTextColor(color)
-            textSize = 11f
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            val success = color == okColor()
+            setTextColor(if (success) Color.WHITE else primary())
+            textSize = 12f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             background = GradientDrawable().apply {
-                setColor(withAlpha(color, 0.16f))
-                cornerRadius = dp(100).toFloat() * radiusDp / 100f
+                setColor(if (success) okColor() else surfaceVariant())
+                cornerRadius = dp(16).toFloat() * radiusDp / 100f
             }
             setPadding(dp(10), dp(3), dp(10), dp(3))
         }
@@ -256,7 +261,7 @@ private fun setupCaptureWebView(w: WebView, platform: String, startUrl: String) 
         javaScriptEnabled = true
         domStorageEnabled = true
         userAgentString = DESKTOP_UA
-        mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         javaScriptCanOpenWindowsAutomatically = true
     }
     val cm = CookieManager.getInstance()
@@ -274,7 +279,7 @@ private fun setupCaptureWebView(w: WebView, platform: String, startUrl: String) 
         override fun onReceivedError(view: WebView, req: WebResourceRequest,
                                      err: WebResourceError) {
             if (req.isForMainFrame)
-                android.util.Log.e("CookieWebView", "mainFrameErr ${err.description} ${req.url}")
+                android.util.Log.e("CookieWebView", "mainFrameErr ${err.errorCode}: ${err.description}")
         }
 
         override fun onPageFinished(view: WebView, url: String) {
@@ -287,7 +292,8 @@ private fun setupCaptureWebView(w: WebView, platform: String, startUrl: String) 
     }
     w.webChromeClient = object : WebChromeClient() {
         override fun onConsoleMessage(m: ConsoleMessage): Boolean {
-            android.util.Log.w("CookieWebView", "console[${m.messageLevel()}] ${m.message()} @${m.sourceId()}:${m.lineNumber()}")
+            // Console payload/source URLs may contain OAuth state or user input; keep only event severity.
+            android.util.Log.d("CookieWebView", "console event level=${m.messageLevel()}")
             return true
         }
     }

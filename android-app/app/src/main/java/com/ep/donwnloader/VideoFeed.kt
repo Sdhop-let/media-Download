@@ -49,6 +49,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -79,6 +82,7 @@ private const val LONG_PRESS_DETAIL_MS = 5_000L
  * - 长按 5 秒：打开详细页（MediaSheet，含播放/分享/复制链接/原帖/作者/删除）
  * - 浮层内 ⋮ 菜单同样可进详细页与各项操作
  */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 fun MediaViewerDialog(
     items: List<MediaItem>,
@@ -117,6 +121,7 @@ fun MediaViewerDialog(
     }
 }
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 private fun ViewerPage(
     m: MediaItem,
@@ -127,7 +132,10 @@ private fun ViewerPage(
     onShowDetails: (MediaItem) -> Unit,
 ) {
     val ctx = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val isVideo = m.mediaType == "video"
+    var lifecycleResumed by remember(m.id) { mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
+    var playbackError by remember(m.id) { mutableStateOf(false) }
     var paused by remember(m.id) { mutableStateOf(false) }
     var menuOpen by remember(m.id) { mutableStateOf(false) }
     // 浮层：默认显示、不自动隐藏（轻击收起 / 双击唤出）
@@ -137,10 +145,15 @@ private fun ViewerPage(
 
     // 图片：解析本地可读文件（自有路径直接用；外部共享路径经 su cat 按需物化到 cache）
     var image by remember(m.id) { mutableStateOf(File(m.filePath).takeIf { it.isFile }) }
-    LaunchedEffect(m.id) {
+    var imageLoadAttempt by remember(m.id) { mutableStateOf(0) }
+    var imageLoadError by remember(m.id) { mutableStateOf(false) }
+    LaunchedEffect(m.id, imageLoadAttempt) {
         if (!isVideo && image == null) {
             val f = withContext(Dispatchers.IO) { ContentAccess.local(m.filePath) }
-            if (f != null) image = f
+            if (f != null) {
+                image = f
+                imageLoadError = false
+            } else imageLoadError = true
         }
     }
 
@@ -149,20 +162,48 @@ private fun ViewerPage(
         if (isVideo) androidx.media3.exoplayer.ExoPlayer.Builder(ctx).build() else null
     }
     var prepared by remember(m.id) { mutableStateOf(false) }
+    DisposableEffect(lifecycleOwner, player) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> lifecycleResumed = true
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> lifecycleResumed = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    DisposableEffect(player) {
+        val p = player ?: return@DisposableEffect onDispose { }
+        val listener = object : androidx.media3.common.Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == androidx.media3.common.Player.STATE_READY) prepared = true
+            }
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                playbackError = true
+                prepared = false
+            }
+        }
+        p.addListener(listener)
+        onDispose { p.removeListener(listener) }
+    }
     DisposableEffect(m.id) { onDispose { player?.release() } }
     LaunchedEffect(m.id) {
         val p = player ?: return@LaunchedEffect
         val src = withContext(Dispatchers.IO) { ContentAccess.local(m.filePath) }
         if (src != null) {
+            playbackError = false
+            prepared = false
             p.setMediaItem(androidx.media3.common.MediaItem.fromUri(Uri.fromFile(src)))
             p.prepare()
-            prepared = true
+        } else {
+            playbackError = true
         }
     }
     // 翻页状态复位 + 播放控制：当前页且未暂停且已就绪才播（paused 变化必须联动 playWhenReady）
-    LaunchedEffect(isCurrent, paused, prepared) {
+    LaunchedEffect(isCurrent, paused, prepared, lifecycleResumed) {
         if (!isCurrent) { paused = false; overlayVisible = true }
-        player?.playWhenReady = isCurrent && !paused && prepared
+        player?.playWhenReady = isCurrent && lifecycleResumed && !paused && prepared
     }
     // 长按满 5 秒 → 详细页（提前抬起则 cancelled，不触发）
     LaunchedEffect(pressed, m.id) {
@@ -218,15 +259,22 @@ private fun ViewerPage(
                 modifier = Modifier.fillMaxSize(),
             )
             // 外部视频物化/缓冲期指示（root 直读：首播前 su cat 单文件，秒级）
-            if (!prepared && isCurrent) {
+            if ((!prepared || playbackError) && isCurrent) {
                 Column(
-                    Modifier.align(Alignment.Center),
+                    Modifier.align(Alignment.Center).clickable {
+                        if (playbackError) {
+                            playbackError = false
+                            player?.seekToDefaultPosition()
+                            player?.prepare()
+                        }
+                    },
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    CircularProgressIndicator(
+                    if (!playbackError) CircularProgressIndicator(
                         color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(34.dp))
                     Spacer(Modifier.height(10.dp))
-                    Text("准备中…", color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
+                    Text(if (playbackError) "播放失败 · 点击重试" else "准备中…",
+                        color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
                 }
             }
         } else {
@@ -241,13 +289,19 @@ private fun ViewerPage(
                 )
             } else if (isCurrent) {
                 Column(
-                    Modifier.align(Alignment.Center),
+                    Modifier.align(Alignment.Center).clickable {
+                        if (imageLoadError) {
+                            imageLoadError = false
+                            imageLoadAttempt++
+                        }
+                    },
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    CircularProgressIndicator(
+                    if (!imageLoadError) CircularProgressIndicator(
                         color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(34.dp))
                     Spacer(Modifier.height(10.dp))
-                    Text("读取中…", color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
+                    Text(if (imageLoadError) "读取失败 · 点击重试" else "读取中…",
+                        color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
                 }
             }
         }

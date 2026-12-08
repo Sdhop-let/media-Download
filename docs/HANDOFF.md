@@ -1,7 +1,7 @@
 # 媒体下载器 · 接手文档（Handoff）
 
-> 最后更新：2026-09-06 · Android v1.1（com.ep.donwnloader）
-> 配套文档：[TASKS.md](TASKS.md) 是权威任务流水账（M6–M9 全部批次与实测记录），本文档讲"怎么接"。
+> **现状优先（2026-12-08）**：文中 M6–M10、UI 重构和实测段落是按时间追加的历史记录，仍有旧版本/旧视觉细节，不应当作当前规格。项目唯一运行端是原生 Android Kotlin + Jetpack Compose；准确工具链、SDK、应用版本、包名后缀与构建路径以 [Gradle 配置](../android-app/app/build.gradle.kts)、[版本目录](../android-app/gradle/libs.versions.toml)、[Gradle Wrapper](../android-app/gradle/wrapper/gradle-wrapper.properties) 为准。当前 UI 与交互摘要见 [UI_DESIGN.md](UI_DESIGN.md)；[TASKS.md](TASKS.md) 是历史流水账。
+> 当前预览构建设置 `applicationIdSuffix = ".preview"`，APK 包 ID 为 `com.ep.donwnloader.preview`；在发布前须确认是否要移除此后缀并核对签名/升级策略。
 
 ---
 
@@ -11,9 +11,9 @@
 
 | 端 | 位置 | 技术栈 | 状态 |
 |---|---|---|---|
-| **Android App** | `android-app/` | Kotlin 2.0.21 + Jetpack Compose (BOM 2024.12.01) + AGP 8.9.1 / Gradle 8.9 | 功能完整，持续迭代 |
+| **Android App** | `android-app/` | Kotlin 2.4.10 + Jetpack Compose (BOM 2025.11.01) + AGP 8.9.1 / Gradle Wrapper 8.14.4 | 唯一目标应用，持续迭代 |
 
-包名 `com.ep.donwnloader`（用户原始拼写，**不要改**）。APK 产物：`android-app/app/build/outputs/apk/debug/app-debug.apk`。
+Namespace / 基础 applicationId 为 `com.ep.donwnloader`（用户原始拼写，**不要改**）；当前 `defaultConfig` 另设 `.preview` 后缀，所以当前 APK applicationId 为 `com.ep.donwnloader.preview`。最低 Android 13（API 33），compileSdk 36、targetSdk 35、versionName 1.3.1。
 
 核心能力：X / Instagram / Bluesky 的图片视频下载，支持**系统分享直达自动下载**、收件箱批量队列、素材库（时间/作者视图）、回收站、应用内播放、代理自动优选与 Clash 配置导入。
 
@@ -23,15 +23,22 @@
 
 ### 2.1 总体结构
 
-单 Activity + Compose，**无导航库**。页面切换 = 底部 tab 索引 + 页内布尔子页（配 BackHandler）。
+单 Activity + Compose，**无 Navigation Compose 路由库**。四个底部 tab 切换原生主页面，额外设计状态在页面内管理；设计稿里的 8 屏不是 8 个原生 Activity/路由：
+
+| 设计屏 / 状态 | 原生实现 | 说明 |
+|---|---|---|
+| 首页、下载任务、多选下载 | `DownloadScreen` | 收件箱/任务分段、下载菜单、多选状态；输入/筛选/进度由真实 `Store` 数据驱动 |
+| 素材库、作者分组 | `LibraryScreen` | 时间网格与作者分组共享真实 DB 查询、搜索/筛选/媒体操作 |
+| 代理 | `ProxyScreen` | 底部独立 tab；当前路由、候选、模式、测速、Clash 导入、日志 |
+| 设置、设置详情 | `SettingsScreen` | 设置首页类别手风琴；同步/回收站仍是实际子页；代理不在设置根目录 |
 
 ```
 MainActivity（SEND/SEND_MULTIPLE 分享入口、剪贴板捕获）
-└─ DownloaderApp()                       // 全局 toast 收集、主题解析、tab 切换
-   ├─ DownloadScreen   下载页（收件箱 + 任务子页）
-   ├─ LibraryScreen    素材库（按时间网格 / 按作者手风琴）
-   ├─ ProxyScreen      代理页（检测/测速/Clash 导入/日志）
-   └─ SettingsScreen   设置页（Cookie/优选折叠块、存储、同步子页）
+└─ DownloaderApp()                       // 全局 toast 收集、固定浅色蓝主题、tab 切换
+   ├─ DownloadScreen   首页/任务/多选状态
+   ├─ LibraryScreen    时间视图/作者分组
+   ├─ ProxyScreen      代理检测、当前路由、测速、Clash 导入与日志
+   └─ SettingsScreen   下载与分享/账号/素材存储/外观/关于分类及真实子页
 ```
 
 ### 2.2 全局单例 `Store`（Store.kt）
@@ -46,24 +53,25 @@ MainActivity（SEND/SEND_MULTIPLE 分享入口、剪贴板捕获）
 | `tasks: TaskManager` | 收件箱捕获、下载队列、任务引擎 |
 | `imageLoader: coil.ImageLoader` | **代理感知**的图片加载器（AsyncImage 必须传它） |
 | `scope` | 全局协程域（SupervisorJob+Default），后台任务统一跑这里 |
-| `pendingShare` / `draftInput` / `themeMode` / `selectedTab` | Compose 全局可观察状态（跨页面共享就放 Store；selectedTab 是底部 tab，空状态跨页引导跳转用） |
+| `pendingShare` / `draftInput` / `selectedTab` | Compose 全局可观察状态（分享暂存、输入草稿、当前四项底部 tab） |
+| `themeMode` / `accentSeed` | SharedPreferences 仍保留历史值；当前 `MainActivity` 固定浅色蓝色主题，设置外观项只读，不要据此宣称 UI 可切深色或改色 |
 
 ### 2.3 关键文件与职责
 
 | 文件 | 职责 |
 |---|---|
-| `IosUI.kt` | **设计系统全部组件**（见 §3），改样式只动这里 |
+| `CouiUI.kt` | **COUI / ColorOS 主题与公共组件**（见 §3），统一样式优先在这里调整 |
 | `Extractors.kt` | 平台提取：URL 识别 `detect()` + fxtwitter / Bluesky 公共 API / IG 移动 API / X syndication，统一输出 `Plan(posts[])` |
 | `ShareIn.kt` | 分享文本 → 提取链接（混排文本/裸链接/t.co 短链跟随跳转） |
 | `TaskManager.kt` | `capture()` 收件箱捕获 → `downloadInbox()` 建任务 → 队列（Channel，2 worker）→ `downloadFile`（路由回退+重试）→ 入库 |
-| `YtDlp.kt` | **T8.8 内嵌 yt-dlp 桥**：原生提取失败（plan.error）时降级 Chaquopy Python 引擎；写 Netscape cookies.txt（X auth_token+ct0 / IG sessionid）；fallbackPlan 只处理 twitter/instagram（Bluesky 公共 API 已稳）；Store.init 后台 warmup 预热 |
+| `YtDlp.kt` | 内嵌 yt-dlp 桥：原生提取失败时降级 Chaquopy Python 引擎；按运行时用户配置的凭据生成临时 Cookie 文件；fallbackPlan 处理 twitter/instagram，Store.init 后台 warmup 预热 |
 | `python/engine.py` | yt-dlp 提取引擎（Chaquopy 打进 app.imy）：extract(url, cookieFile, proxy, playlistEnd) → JSON；只挑 http 渐进式直链（拒 HLS/DASH，现有下载器无解复用内核）；主页批量 playlistend 限条 |
 | `ProxyManager.kt` | 候选检测（手动>直连>端口扫描>Clash 导入）、测速（延迟×2+吞吐，评分=速度÷(1+延迟/300)）、优选循环（20s tick，全挂 20s 积极重试，间隔门控全量复测+自动切换） |
 | `ClashConfig.kt` | Clash YAML 最小解析（proxies flow/block + 裸 `socks5://` 链接 + base64 订阅解码）；**仅 http/socks5 可用**，ss/vmess/trojan 标记跳过（OkHttp 无加密协议内核） |
 | `Net` (Store.kt) | OkHttp 工厂：`client(route)` 按路由挂 http/socks5 代理；`probe`/`throughput` 测速 |
-| `Db.kt` | SQLiteOpenHelper v3：authors/posts/media(软删 deleted)/tasks/proxy_candidates/proxy_log/inbox(preview_url) |
+| `Db.kt` | SQLiteOpenHelper schema version 8：authors/posts/media（软删 deleted）/tasks/proxy_candidates/proxy_log/inbox（preview_url）及后续迁移 |
 | `Background.kt` | `DownloadService`（dataSync 前台服务保活）+ `ensureDownloadService` + OptimizeWorker（WorkManager 周期优选） |
-| `MonetResolver.kt` | 莫奈取色：免权限壁纸位图多点采样（Celebi 全局量化 + Score 多候选 × 4×4 分块主导色）→ 三 seed 独立 TonalPalette 派生；持久化缓存重启首帧即取色（见 §7.8） |
+| `ColorScience.kt` | 主题强调色的 HCT 派生与亮度/对比相关色彩计算；界面主题由 `EqTheme` 提供，不采集或渲染壁纸背景 |
 
 ### 2.4 核心数据流
 
@@ -91,7 +99,7 @@ LibraryScreen ← listMediaTime / listAuthors（JOIN authors/posts/media）
 
 ### 2.5 数据库迁移规范
 
-版本号在 `Db` 构造参数（当前 **3**）。新增列：`onUpgrade` 里 `ALTER TABLE ... ADD COLUMN`，**同时**把该列追加到 `CREATE TABLE` 末尾——保证新装与升级两条路径 `SELECT *` 列序一致（`inboxRow` 按下标取列）。参考 `preview_url`（v3）的做法。
+版本号在 `Db` 构造参数（当前 **8**；读源码确认，不要依赖本文固定数字）。新增列：`onUpgrade` 里 `ALTER TABLE ... ADD COLUMN`，**同时**把该列追加到 `CREATE TABLE` 末尾——保证新装与升级两条路径 `SELECT *` 列序一致（`inboxRow` 按下标取列）。`preview_url` 是早期 v3 迁移的历史示例。
 
 ---
 
@@ -99,27 +107,27 @@ LibraryScreen ← listMediaTime / listAuthors（JOIN authors/posts/media）
 
 ### 3.1 理念
 
-1. **iOS 26 Liquid Glass × 莫奈深蓝**：所有界面是"玻璃卡片浮在极光渐变上"，不用 Material 默认样式。浅/深双主题（`MonetLight`/`MonetDark`），可选莫奈动态取色（Android 12+ 壁纸取色，`dynamicColor`）。
-2. **页面标题规范（已定型，勿破坏）**：每个页面**只有一个居中大标题**（20sp Bold），眉题（MEDIA DOWNLOADER）和副标题一律删除。
-3. **悬浮玻璃底栏**：`GlassTabBar`（56dp 胶囊）悬浮在内容上，内容延伸到屏幕底、从胶囊后穿过；每屏 `contentPadding` 底部预留 **100–124dp** 保证能滚出底栏。
-4. **统一反馈**：Toast 走 `Store.tasks.toast` / `Store.proxy.toast`（StateFlow，全局收集）；进行中状态用 `IosProgress` 流光条。
-5. **语义色**：`OkColor/WarnColor/ErrColor/BsColor/IgColor` + `PlatBadge`/`StatusPill`，平台与状态全app同色。
+1. **COUI-Kit 浅色蓝色**：当前 Compose 启动入口固定浅色主题；页面底色 `#F0F1F2`、主蓝 `#0080FF`、操作蓝 `#0066CC`，实色白卡。UI 不提供深色模式或强调色选择器；旧 SharedPreferences 值不等同于当前可用控件。禁止 Liquid Glass、折射/模糊背景、透明玻璃卡片及玻璃底栏。
+2. **信息层级优先**：页面标题居中；首页突出收件箱状态与下载入口；素材库突出真实统计、筛选和内容；设置首页使用类别手风琴，代理保持独立底部 tab。
+3. **固定实色底栏**：`CouiNavigationBar` 固定在内容区下方，使用不透明表面并避开系统导航栏 inset；滚动列表必须提供足够底部留白，避免末项被遮挡。
+4. **统一反馈**：Toast 走 `Store.tasks.toast` / `Store.proxy.toast`（StateFlow，全局收集）；进行中状态使用 `CouiProgress`。
+5. **语义色**：`OkColor/WarnColor/ErrColor/BsColor/IgColor` + `PlatBadge`/`StatusPill`，平台与状态全 app 同色。
 
-### 3.2 组件清单（都在 IosUI.kt，UI 只允许用这些）
+### 3.2 组件清单（`CouiUI.kt` 是公共组件与主题实现）
 
 | 组件 | 用途 | 要点 |
 |---|---|---|
-| `GlassBackground` | 页面背景 | 极光光斑只在顶部（底部光斑已删，给底栏让位） |
-| `GlassCard(topStripe=)` | 一切卡片 | 24dp 圆角玻璃+描边+投影；topStripe 做状态色顶条 |
-| `GlassButton(text, onClick, enabled, kind)` | 按钮 | Primary=深蓝渐变 / Ghost=玻璃描边 |
-| `GlassTextField` | 输入框 | 18dp 圆角无边框玻璃容器 |
-| `IosSegmented` | 分段切换 | 等宽选中渐变 |
-| `IosSwitch` | 开关 | 主题化绿色 |
-| `IosChip` | 横滑小胶囊 | 素材库旧筛选遗留 |
-| `IosProgress(pct)` | 进度条 | pct=null 为不确定态流光扫描 |
-| `StatusPill` / `PlatBadge` | 状态/平台徽章 | |
-| `EmptyState(icon, title, hint, actionText, onAction, compact)` | 空状态面板 | 轻玻璃容器+渐变圆标锚点+主/副文案+可选操作胶囊；compact 用于页内小节；所有空列表统一用它，禁止裸放文字 |
-| `SectionTitle` / `LargeTitle` | 标题 | LargeTitle 已弃用（只留旧引用） |
+| `EqTheme` / `EqColors` | 固定 COUI-Kit 浅色蓝色主题 | 页面底色、实色 surface、分隔色、文字与强调色统一由主题提供 |
+| `CouiPageHeader` / `CouiCenteredPageHeader` | 页面标题 | 左对齐通用版与居中设计稿版；当前主屏用居中版 |
+| `CouiCard(topStripe=)` | 分组与业务卡片 | 实色 surface、轻圆角、低/无阴影；topStripe 可表达任务/状态 |
+| `CouiButton` | 操作按钮 | Primary 实色强调；Ghost 使用中性实色/细边框 |
+| `CouiTextField` | 输入框 | 实色容器、明确焦点态与一致圆角 |
+| `CouiFilterChip` / `CouiSegmented` | 筛选与分段切换 | 选中态用强调色或实色 surface，不使用透明折射层 |
+| `CouiSwitch` / `CouiProgress` | 开关与进度 | 使用主题语义色与中性轨道 |
+| `CouiNavigationBar` | 底部主导航 | 固定不透明 surface，适配系统导航栏 inset |
+| `StatusPill` / `PlatBadge` | 状态/平台徽章 | 跨页面复用语义色 |
+| `EmptyState` | 空状态 | 中性实色内容区、图标锚点、主副文案及可选操作 |
+| `CouiRow` / `SectionTitle` / `Chevron` | 设置行与分区 | 用于信息分组、列表式设置及导航反馈 |
 
 **页内私有组件模式**（各 Screen 内自建，命名保持一致）：
 - `RowScope.FilterChip(label, selected, onClick)`：**一行五等分/四等分**等宽胶囊（下载页、素材库在用），11sp。
@@ -131,24 +139,20 @@ LibraryScreen ← listMediaTime / listAuthors（JOIN authors/posts/media）
 
 ## 4. 新增界面 / 样式如何统一设计
 
-### 4.1 新页面标准骨架（照抄即可）
+### 4.1 新页面标准骨架
 
 ```kotlin
 @Composable
 fun XxxScreen() {
-    var subPage by remember { mutableStateOf(false) }        // 子页开关（可选）
-    BackHandler(enabled = subPage) { subPage = false }       // 子页必须配返回
+    var subPage by remember { mutableStateOf(false) }
+    BackHandler(enabled = subPage) { subPage = false }
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp, 6.dp, 16.dp, 116.dp),  // 底部≥116 给悬浮底栏
+        modifier = Modifier.fillMaxSize().background(eq().bg),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        item {   // 唯一标题：居中，无眉题无副标题
-            Text("页面名", textAlign = TextAlign.Center,
-                fontWeight = FontWeight.Bold, fontSize = 20.sp,
-                modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 4.dp))
-        }
-        // …玻璃卡片 / 筛选行 / 内容
+        item { CouiCenteredPageHeader("页面名", "简短说明") }
+        // …COUI 实色卡片 / 筛选行 / 内容
     }
 }
 ```
@@ -157,25 +161,25 @@ fun XxxScreen() {
 
 | 需求 | 模式出处 | 要点 |
 |---|---|---|
-| 对称头部（左动作/中标题/右动作） | DownloadScreen 头部 | 两侧 `GlassButton(..., modifier = Modifier.width(88.dp))`，标题 `weight(1f)` 居中 |
+| 页面头部与动作 | `CouiCenteredPageHeader` / `CouiPageHeader` | 当前设计稿主屏标题居中；复用其他页面时依其标题布局 |
 | 等宽筛选胶囊一排 | DownloadScreen `FilterChip` | `Row(spacedBy 6) { FilterChip(...)×N }`，组件内 `weight(1f)` |
 | 折叠块（带过渡动画） | SettingsScreen X Cookie | `CollapseRow` 头 + `AnimatedVisibility(open, enter = expandVertically()+fadeIn(), exit = shrinkVertically()+fadeOut())` |
-| 满长胶囊 tab（点入子页） | DownloadScreen「任务与历史」 | `clip(RoundedCornerShape(100.dp)) + c.fill 背景 + c.rim 描边`，右侧计数+▸/▾；子页配 BackHandler |
-| 底部弹层菜单 | DownloadScreen 下载菜单 / ProxyScreen 导入 | `ModalBottomSheet(containerColor = if (c.isDark) 0xF20E1830 else 0xF7F4F8FE, scrimColor = 0x66000000)` |
+| 分段切换 | `CouiSegmented` | 统一选择态与可访问语义；子页返回配合 `BackHandler` |
+| 底部弹层菜单 | DownloadScreen / ProxyScreen 导入 | `ModalBottomSheet(containerColor = eq().surface)`，使用不透明主题表面 |
 | 批量选择 | DownloadScreen 收件箱 / LibraryScreen 长按删除 | `selectMode` + `remember { mutableStateListOf<Long>() }` + 操作栏「已选 N｜全选｜取消｜主操作」+ BackHandler |
-| 两等分按钮 | ProxyScreen 重新检测/立即测速 | `Row { GlassButton(a, Modifier.weight(1f)); GlassButton(b, Modifier.weight(1f)) }` |
+| 两等分按钮 | ProxyScreen 重新检测/立即测速 | `Row { CouiButton(a, Modifier.weight(1f)); CouiButton(b, Modifier.weight(1f)) }` |
 | 全屏对话框（图片/视频） | LibraryScreen `ImageViewerDialog`/`PlayerDialog` | **必须** `DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)`，否则非全屏露底（踩过坑） |
 | 长按进批量 | LibraryScreen MediaCell | `combinedClickable(onClick, onLongClick)`，`@OptIn(ExperimentalFoundationApi::class)` |
 
 ### 4.3 硬性规则
 
-1. **颜色一律走主题**：`ios()`（=LocalMonet）或 MaterialTheme，禁止硬编码 except 弹层容器色等既有常量；暗色分支用 `c.isDark`。
+1. **颜色一律走主题**：使用 `eq()` / `LocalEq` 或 `MaterialTheme`；COUI-Kit 当前主界面固定浅色蓝色，避免局部硬编码造成偏色。
 2. **异步图片必须传 `imageLoader = Store.imageLoader`**（否则不走代理路由加载失败）。
 3. **网络/DB 一律 `Dispatchers.IO`**（`scope.launch(Dispatchers.IO)` 或 `withContext`），结果写回 StateFlow 驱动重组；全局后台用 `Store.scope`。
 4. **用户反馈统一 Toast**：`Store.tasks.toast.value = "…"`，不要自造 Snackbar。
 5. **跨页面共享状态放 Store**（Compose mutableStateOf），页内私有才用 remember；注意 tab 切换会销毁 remember（草稿类状态要提升到 Store，如 `draftInput`）。
 6. **新增持久化数据**：Db 版本号 +1，onUpgrade 写 ALTER，CREATE 同步补列（见 §2.5）。
-7. 新组件先找 IosUI.kt 有没有等价物；没有就加到 IosUI.kt 让全app复用，不要在页面里私造一份通用样式。
+7. 新组件先检查 `CouiUI.kt` 是否已有等价物；没有就添加为全 app 可复用的 COUI 组件，不要在单页重复实现通用样式。
 
 ---
 
@@ -184,15 +188,14 @@ fun XxxScreen() {
 | 元素 | 数值 |
 |---|---|
 | 页面左右边距 / 列表 item 间距 | 16dp / 10dp |
-| 卡片内边距 | 14dp（紧凑 10–12dp） |
-| 大标题 | 20sp Bold 居中，top 2dp bottom 4–6dp |
-| 对称头部动作胶囊 | 宽 88dp |
-| 底栏胶囊 | 高 56dp、圆角 28dp、内边距 5dp、水平外边距 12dp、bottom 8dp |
-| 筛选胶囊 | 竖直 padding 7dp、字号 11sp、行 spacedBy 6dp |
-| 满长胶囊 tab | 水平 18dp / 竖直 12dp、字 13.5sp Bold |
-| 素材网格 | 按时间 3 列 / 作者内 4 列，间距 6dp，格子圆角 14dp |
-| 列表底部 contentPadding | 100–124dp |
-| 预览图（收件箱卡） | 头像 42dp 圆 + 预览 64×48dp 圆角 10dp，×N 角标右下 |
+| 卡片内边距 | 12–16dp |
+| 页面标题 | 24sp 左对齐，标题与副标题分级 |
+| 卡片 | 实色主题表面，圆角约 16dp，不使用透明折射表面 |
+| 固定底栏 | 主题实色表面，单独占据布局底部并适配系统 inset |
+| 筛选项 | 横向滚动或自适应换行，触控高度至少 38dp |
+| 素材网格 | 3 列，间距约 6dp，图片圆角约 14dp |
+| 列表底部留白 | 根据固定导航栏与页面布局需要设置，不使用悬浮栏穿透布局 |
+| 收件箱预览 | 缩略图与作者信息并列，状态/来源文案清晰可见 |
 
 ---
 
@@ -209,19 +212,21 @@ fun XxxScreen() {
 | Bluesky | 帖子/主页/视频（公共 API 免登录，视频走 getBlob） | ✅ |
 | 分享直达 | SEND/SEND_MULTIPLE → 捕获 → 自动下载（可关） | ✅ 真机实测（X 主页 13 文件、Bluesky 67 文件） |
 | 收件箱 | 捕获/元数据/预览图/状态漏斗/单条与批量下载/**自选批量**/去重/失败重试 | ✅ |
-| 下载页 | 粘贴区折叠+剪贴板自动捕获、下载菜单（全部/批量）、任务与历史胶囊子页 | ✅ |
-| 素材库 | 按时间网格、按作者手风琴（下载倒序）、统计玻璃块、平台/类型筛选、**长按批量删除**（软删）、详情弹层、全屏图片查看、应用内视频播放（Media3） | ✅ |
+| 下载页 | 常驻捕获区、剪贴板读取、收件箱状态筛选、全部/自选批量下载、任务与历史视图 | ✅ |
+| 素材库 | 按时间网格、按作者手风琴（下载倒序）、素材统计、平台/类型筛选、**长按批量删除**（软删）、详情弹层、全屏图片查看、应用内视频播放（Media3） | ✅ |
 | 回收站 | 软删/恢复/彻底删除 | ✅ |
 | 本地导入 | 扫描下载目录重登记、同步其他目录（路径验证+判重登记不复制） | ✅ |
 | 代理 | 自动检测+端口扫描+手动+直连、测速评分优选、周期复测自动切换、事件日志折叠 | ✅ |
 | | Clash 配置导入（文件/粘贴/URL，http/socks5；base64 订阅解码） | ✅ 加密协议节点跳过 |
-| 设置 | Cookie 折叠块、分享自动下载开关、主题/莫奈取色、支持范围/关于 | ✅ |
+| 设置 | Cookie 折叠块、分享自动下载开关、浅/深主题与强调色、支持范围/关于 | ✅ |
 | 账号登入 | ~~浏览器登录回显账号~~ | 已移除（浏览器无法回传 Cookie，不可行） |
 | 内嵌 yt-dlp | T8.8 已实施（Chaquopy **16.1.0**，APK ~57MB） | ✅ 降级通道已接；真机实测 `YtDlp: warmup ok` |
 
 ---
 
 ## 7. 做过哪些优化（为什么现在是这个样子）
+
+> 本节中的部分早期实现记录（包括旧的壁纸动态取色方案）仅用于历史追溯；它们不再代表当前主题和 UI 架构。当前 Android UI 为 COUI/ColorOS 实色设计，主题来源为用户选定强调色及明暗模式。
 
 1. **下载可靠性**：提取与下载双路由回退（主路由失败换备用）；每文件独立容错（单文件失败不毁任务）；每路由 2 次重试 + 成功路由记忆；逐任务中断标记（应用重启不悬挂）。
 2. **去重三层**：收件箱按 URL、media 按 (post, index) 唯一约束、本地导入/重扫按 source_url 判重。
@@ -247,16 +252,15 @@ fun XxxScreen() {
 
 ## 9. 构建与调试（Windows 环境坑全录）
 
-```bash
-# 构建（代理按需；依赖走阿里云镜像，wrapper 腾讯镜像）
-# ⚠️ build 目录已迁到 D:\AndroidDev\build-epdownloader（layout.buildDirectory），APK 不再在项目内
+```powershell
+# 要求 JDK 21、Android SDK API 36、Python 3.12（Chaquopy buildPython）
 cd android-app
-GRADLE_OPTS="-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=7897 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=7897" \
-  ./gradlew.bat assembleDebug
-# 产物 D:\AndroidDev\build-epdownloader\app\outputs\apk\debug\app-debug.apk（v1.1 含 Chaquopy 约 55.8MB）
+$env:JAVA_HOME = "<JDK 21 路径>"
+$env:CHAQUOPY_BUILD_PYTHON = "<Python 3.12 路径>" # 可选；Windows 会尝试 D:/Python312/python.exe
+.\gradlew.bat :app:assembleDebug
 
-# 安装（覆盖保留数据）
-adb install -r D:\AndroidDev\build-epdownloader\app\outputs\apk\debug\app-debug.apk
+# 安装包路径：EP_BUILD_DIR\outputs\apk\debug\app-debug.apk。
+# 未指定 EP_BUILD_DIR 时，Windows 若 D:/AndroidDev/build-epdownloader 存在则用该目录；否则写入 android-app/build-epdownloader/app。
 ```
 
 - 原生 adb 在 `D:\AndroidDev\sdk\platform-tools\adb.exe`（MCP 进程的 adb 解析损坏）。
@@ -267,7 +271,7 @@ adb install -r D:\AndroidDev\build-epdownloader\app\outputs\apk\debug\app-debug.
 - 模拟器 AVD：MemoTest（API 35，易掉线，重启即可）；装 APK 报 `allocateBytes` NPE = /data 满 → `adb shell pm trim-caches 999999999999`。
 - 模拟器代理指向宿主机 `10.0.2.2`（ProxyManager 已自动探测）；真机走自身网络/VPN。
 - fxtwitter 单推必须 `/{handle}/status/{id}` 路径且带浏览器 UA；部分老推文 404 属外部数据问题。Bluesky 视图 embed 的 `$type` 带 `#view` 后缀，视频经 `getBlob` 免登录直下。
-- 提交规范：**不要自动 git commit，留给用户**。
+- 版本控制：除非用户明确要求，不自动 commit/push；用户要求上传时，仅审阅并暂存约定范围，排除本机缓存、构建产物及未确认的个人数据。
 
 ### 9.1 T8.8 Chaquopy 构建专项坑（2026-09-07 血泪实录，改 Python 依赖前必读）
 

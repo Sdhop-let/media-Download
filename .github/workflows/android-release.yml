@@ -37,21 +37,103 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Make Gradle wrapper executable
-        working-directory: android-app
-        run: chmod +x gradlew
-
-      - name: Build Android APK
+      - name: Run unit tests and Android lint
         working-directory: android-app
         env:
           CHAQUOPY_BUILD_PYTHON: ${{ steps.setup-python.outputs.python-path }}
           EP_BUILD_DIR: ${{ github.workspace }}/build-epdownloader/app
-        run: ./gradlew --no-daemon --stacktrace assembleDebug
+        run: ./gradlew --no-daemon testDebugUnitTest lintDebug
+
+      - name: Decode and validate release signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=()
+          [[ -n "${ANDROID_KEYSTORE_BASE64:-}" ]] || missing+=(ANDROID_KEYSTORE_BASE64)
+          [[ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ]] || missing+=(ANDROID_KEYSTORE_PASSWORD)
+          [[ -n "${ANDROID_KEY_ALIAS:-}" ]] || missing+=(ANDROID_KEY_ALIAS)
+          [[ -n "${ANDROID_KEY_PASSWORD:-}" ]] || missing+=(ANDROID_KEY_PASSWORD)
+          if (( ${#missing[@]} > 0 )); then
+            echo "::error::Missing required GitHub Actions secrets: ${missing[*]}. Configure all four release-signing secrets before publishing."
+            exit 1
+          fi
+
+          keystore="$RUNNER_TEMP/media-downloader-release.keystore"
+          if ! printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 is not valid base64."
+            exit 1
+          fi
+          if [[ ! -s "$keystore" ]]; then
+            echo "::error::The decoded Android release keystore is empty."
+            exit 1
+          fi
+          chmod 600 "$keystore"
+          if ! keytool -list -keystore "$keystore" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" >/dev/null 2>&1; then
+            echo "::error::The release keystore or configured signing key is invalid."
+            exit 1
+          fi
+
+      - name: Make Gradle wrapper executable
+        working-directory: android-app
+        run: chmod +x gradlew
+
+      - name: Build signed release APK
+        working-directory: android-app
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/media-downloader-release.keystore
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          CHAQUOPY_BUILD_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+          EP_BUILD_DIR: ${{ github.workspace }}/build-epdownloader/app
+        run: ./gradlew --no-daemon --stacktrace assembleRelease
+
+      - name: Verify APK uses the configured release key
+        working-directory: android-app
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/media-downloader-release.keystore
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          EP_BUILD_DIR: ${{ github.workspace }}/build-epdownloader/app
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="$EP_BUILD_DIR/outputs/apk/release/app-release.apk"
+          if [[ ! -f "$apk" ]]; then
+            echo "::error::assembleRelease did not produce the expected APK: $apk"
+            exit 1
+          fi
+          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [[ -z "$sdk_root" ]]; then
+            echo "::error::Android SDK path is unavailable; cannot verify APK signing."
+            exit 1
+          fi
+          apksigner="$sdk_root/build-tools/36.0.0/apksigner"
+          if [[ ! -x "$apksigner" ]]; then
+            echo "::error::apksigner was not found at $apksigner"
+            exit 1
+          fi
+
+          verification="$("$apksigner" verify --verbose --print-certs "$apk")"
+          printf '%s\n' "$verification"
+          actual_digest="$(printf '%s\n' "$verification" | awk -F': ' '/Signer #1 certificate SHA-256 digest:/ {gsub(/:/, "", $2); gsub(/[[:space:]]/, "", $2); print toupper($2); exit}')"
+          expected_digest="$(keytool -exportcert -keystore "$ANDROID_KEYSTORE_PATH" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" | sha256sum | awk '{print toupper($1)}')"
+          if [[ -z "$actual_digest" || "$actual_digest" != "$expected_digest" ]]; then
+            echo "::error::The APK signer does not match the configured GitHub release keystore. Refusing to publish it."
+            exit 1
+          fi
+          echo "Verified: APK signature matches the configured release keystore."
 
       - name: Rename APK for this tag
         env:
           TAG_NAME: ${{ github.ref_name }}
-        run: cp "build-epdownloader/app/outputs/apk/debug/app-debug.apk" "$RUNNER_TEMP/MediaDownloader-${TAG_NAME}.apk"
+          EP_BUILD_DIR: ${{ github.workspace }}/build-epdownloader/app
+        run: cp "$EP_BUILD_DIR/outputs/apk/release/app-release.apk" "$RUNNER_TEMP/MediaDownloader-${TAG_NAME}.apk"
 
       - name: Upload APK build artifact
         uses: actions/upload-artifact@v4
@@ -83,3 +165,8 @@ jobs:
           generate_release_notes: ${{ steps.release-notes.outputs.generate }}
           files: ${{ runner.temp }}/MediaDownloader-${{ github.ref_name }}.apk
           fail_on_unmatched_files: true
+
+      - name: Remove temporary signing material
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/media-downloader-release.keystore"

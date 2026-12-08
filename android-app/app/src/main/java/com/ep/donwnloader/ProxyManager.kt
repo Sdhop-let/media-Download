@@ -28,20 +28,28 @@ class ProxyManager {
     @Volatile private var lastEnvLog: String? = null
 
     @Volatile private var best: ProxyCand? = null
+    @Volatile private var manualVerifiedLabel: String? = null
+    @Volatile private var manualVerifiedLatencyMs: Double? = null
+    @Volatile private var manualVerifiedAtMs = 0L
     @Volatile private var lastFullMs = 0L
     @Volatile private var lastMeteredLog = false
+
+    /** 最近一次测速是否跑了吞吐（false = 计费网络按延迟评分）。
+     *  UI 用它区分「速度 —」（尚未测速）与「按延迟评分」（移动数据省流，属预期而非异常）。 */
+    @Volatile var lastTestThroughput: Boolean = true
+        private set
 
     fun start() {
         Store.scope.launch(Dispatchers.IO) { detectAndTest("启动检测") }
         Store.scope.launch(Dispatchers.IO) { optimizeLoop() }
     }
 
-    /** 当前网络是否计费（移动数据等）；判断失败按非计费处理。 */
+    /** 当前网络是否计费（移动数据等）；网络状态未知时保守跳过吞吐测试。 */
     fun meteredNetwork(): Boolean = try {
         val cm = Store.appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val caps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
-        caps != null && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-    } catch (_: Exception) { false }
+        caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    } catch (_: Exception) { true }
 
     // ---------- 路由 ----------
 
@@ -61,13 +69,78 @@ class ProxyManager {
     }
 
     fun bestLabel(): String = best?.label() ?: "—"
+
+    fun currentRouteVerified(): Boolean = when (Store.prefs.proxyMode) {
+        "direct" -> cands.value.firstOrNull { it.type == "direct" }?.alive == true
+        "manual" -> {
+            val parsed = ProxyUrl.parse(Store.prefs.manualProxy)
+            parsed != null && parsed.display() == manualVerifiedLabel && manualVerifiedAtMs > 0L
+        }
+        else -> {
+            val route = currentRoute()
+            if (route == null) cands.value.firstOrNull { it.type == "direct" }?.alive == true
+            else {
+                val parsed = ProxyUrl.parse(route)
+                val selected = parsed?.let { p -> cands.value.firstOrNull {
+                    it.alive && it.type == p.scheme && it.host == p.host && it.port == p.port
+                } }
+                selected?.alive == true
+            }
+        }
+    }
+
+    fun currentRouteLatency(): Double? = when (Store.prefs.proxyMode) {
+        "manual" -> if (currentRouteVerified()) manualVerifiedLatencyMs else null
+        else -> {
+            val route = currentRoute()
+            if (route == null) cands.value.firstOrNull { it.type == "direct" }?.latencyMs
+            else ProxyUrl.parse(route)?.let { p -> cands.value.firstOrNull {
+                it.type == p.scheme && it.host == p.host && it.port == p.port
+            }?.latencyMs }
+        }
+    }
+
+    fun currentRouteSpeed(): Double? {
+        if (Store.prefs.proxyMode == "manual" || Store.prefs.proxyMode == "direct") return null
+        val route = currentRoute() ?: return null
+        return ProxyUrl.parse(route)?.let { p -> cands.value.firstOrNull {
+            it.type == p.scheme && it.host == p.host && it.port == p.port
+        }?.speedMbps }
+    }
+
+    private fun updateManualVerificationFromCandidates(): Boolean {
+        if (Store.prefs.proxyMode != "manual") return true
+        val parsed = ProxyUrl.parse(Store.prefs.manualProxy)
+        val candidate = parsed?.let { route -> cands.value.firstOrNull {
+            it.type == route.scheme && it.host == route.host && it.port == route.port
+        } }
+        if (parsed != null && candidate?.alive == true) {
+            manualVerifiedLabel = parsed.display()
+            manualVerifiedLatencyMs = candidate.latencyMs
+            manualVerifiedAtMs = System.currentTimeMillis()
+            lastError.value = null
+            return true
+        }
+        manualVerifiedLabel = null
+        manualVerifiedLatencyMs = null
+        manualVerifiedAtMs = 0L
+        lastError.value = "手动代理不可达：${parsed?.display() ?: "格式无效或未填写"}"
+        return false
+    }
+
     fun bestLatency(): Double? = best?.latencyMs
     fun bestSpeed(): Double? = best?.speedMbps
 
     fun setMode(mode: String, manual: String? = null) {
         Store.prefs.proxyMode = mode
+        if (mode != "manual") {
+            manualVerifiedLabel = null
+            manualVerifiedLatencyMs = null
+            manualVerifiedAtMs = 0L
+        }
         if (manual != null) Store.prefs.manualProxy = manual
-        Store.db.addProxyLog("模式", "切换为 $mode" + (manual?.let { "（$it）" } ?: ""))
+        val safeManual = manual?.let { ProxyUrl.parse(it)?.display() ?: "[格式无效]" }
+        Store.db.addProxyLog("模式", "切换为 $mode" + (safeManual?.let { "（$it）" } ?: ""))
         publish()
         when (mode) {
             // 地址为空时不做验证：空串会被 Net.probe 退化成「直连」探测并成功，
@@ -85,17 +158,31 @@ class ProxyManager {
 
     /** 手动代理即时连通性验证：成功清错误 + 报延迟，失败设错误横幅 + 提示。 */
     private suspend fun verifyManual(manual: String) {
-        // 防御：空白地址一律不探测（Net.probe("") 会退化为直连探测并误报成功）
-        if (manual.isBlank()) { lastError.value = "手动代理地址为空"; return }
+        // Reject invalid non-empty routes; they must never fall through to direct/system routing.
+        val parsed = ProxyUrl.parse(manual)
+        if (parsed == null) {
+            manualVerifiedLabel = null
+            manualVerifiedLatencyMs = null
+            manualVerifiedAtMs = 0L
+            lastError.value = if (manual.isBlank()) "手动代理地址为空" else "手动代理格式无效，请检查地址与端口"
+            return
+        }
+        val safeLabel = parsed.display()
         testing.value = true
         publish()
         try {
             val ms = Net.probe(manual, "https://cp.cloudflare.com/generate_204", 6)
             if (ms == null) {
-                lastError.value = "手动代理连接失败：$manual"
-                Store.db.addProxyLog("错误", "手动代理不可达：$manual")
+                manualVerifiedLabel = null
+                manualVerifiedLatencyMs = null
+                manualVerifiedAtMs = 0L
+                lastError.value = "手动代理连接失败：$safeLabel"
+                Store.db.addProxyLog("错误", "手动代理不可达：$safeLabel")
                 toast.value = "手动代理连接失败，请检查地址或端口"
             } else {
+                manualVerifiedLabel = safeLabel
+                manualVerifiedLatencyMs = ms
+                manualVerifiedAtMs = System.currentTimeMillis()
                 lastError.value = null
                 Store.db.addProxyLog("检测", "手动代理已生效，延迟 ${ms.toInt()}ms")
                 toast.value = "手动代理已生效，延迟 ${ms.toInt()}ms"
@@ -117,7 +204,7 @@ class ProxyManager {
         if (manual.isNotBlank()) {
             val p = ProxyUrl.parse(manual)
             if (p == null) {
-                Store.db.addProxyLog("错误", "手动代理无法解析：$manual（${ProxyUrl.HINT}）")
+                Store.db.addProxyLog("错误", "手动代理格式无效（${ProxyUrl.HINT}）")
                 lastError.value = "手动代理格式无效，请检查地址与端口"
             } else {
                 found[p.display()] = ProxyCand(
@@ -134,8 +221,8 @@ class ProxyManager {
             if (!raw.isNullOrBlank()) {
                 val first = raw.split(",", " ").firstOrNull { it.contains(':') }
                 val p = first?.let { ProxyUrl.parse(if (it.contains("://")) it else "http://$it") }
-                if (p != null) found[p.display()] =
-                    ProxyCand(0, p.scheme, p.host, p.port, "系统代理", null, null, 0.0, false, "")
+                if (p != null) found.putIfAbsent(p.display(),
+                    ProxyCand(0, p.scheme, p.host, p.port, "系统代理", null, null, 0.0, false, ""))
             }
         } catch (_: Exception) {
         }
@@ -174,13 +261,15 @@ class ProxyManager {
             }.awaitAll().filterNotNull()
         }
         classified.forEach { (h, p, type) ->
-            found["$type://$h:$p"] = ProxyCand(0, type, h, p, "端口扫描", null, null, 0.0, false, "")
+            found.putIfAbsent("$type://${formatProxyHost(h)}:$p",
+                ProxyCand(0, type, h, p, "端口扫描", null, null, 0.0, false, ""))
         }
         // Clash 导入节点（http/socks5 可直用；持久化在 prefs，重启与复检均保留）
         ClashConfig.parse(Store.prefs.clashImport).filter { it.usable }.forEach { n ->
-            val key = "${n.type}://${n.host}:${n.port}"
+            val key = "${n.type}://${formatProxyHost(n.host)}:${n.port}"
             if (key !in found) {
-                found[key] = ProxyCand(0, n.type, n.host, n.port, "导入", null, null, 0.0, false, "")
+                found[key] = ProxyCand(0, n.type, n.host, n.port, "导入", null, null, 0.0, false, "",
+                    auth = n.auth)
             }
         }
         found.values.toList()
@@ -240,11 +329,13 @@ class ProxyManager {
 
     suspend fun detectAndTest(reason: String, testThroughput: Boolean = true) {
         if (testing.value) return
+        val runThroughput = testThroughput && !meteredNetwork()
         testing.value = true
+        lastTestThroughput = runThroughput
         // 计费网络节流日志：移动数据下切换为按延迟优选，每进入一次计费会话只提示一次
-        if (testThroughput) lastMeteredLog = false
-        else if (!lastMeteredLog) {
-            Store.db.addProxyLog("计费网络", "移动数据下跳过吞吐测速，按延迟优选")
+        if (runThroughput) lastMeteredLog = false
+        else if (testThroughput && !lastMeteredLog) {
+            Store.db.addProxyLog("计费网络", "计费或网络状态未知，跳过吞吐测速，按延迟优选")
             lastMeteredLog = true
         }
         publish()
@@ -255,18 +346,25 @@ class ProxyManager {
                 c.copy(id = Store.db.upsertCandidate(c.type, c.host, c.port, c.source))
             }
             cands.value = list
-            testAll(testThroughput)
+            testAll(runThroughput)
             best = cands.value.filter { it.alive }.maxByOrNull { it.score }
+            if (Store.prefs.proxyMode == "manual") updateManualVerificationFromCandidates()
             Store.db.addProxyLog("检测",
                 "$reason: 发现 ${found.size} 个候选，当前最优 ${bestLabel()}（评分 ${"%.2f".format(best?.score ?: 0.0)}）")
             // 全挂提示 + 错误横幅
             val aliveCnt = cands.value.count { it.alive }
-            if (aliveCnt == 0) {
-                val msg = when (Store.prefs.proxyMode) {
-                    "manual" -> "手动代理不可达：${Store.prefs.manualProxy.ifBlank { "未填写" }}"
-                    "auto" -> "未检测到可用代理（含直连），请检查网络或手动配置"
-                    else -> "直连网络不可用"
+            if (Store.prefs.proxyMode == "manual") {
+                if (!currentRouteVerified()) {
+                    val msg = "手动代理不可达：${ProxyUrl.parse(Store.prefs.manualProxy)?.display() ?: "格式无效或未填写"}"
+                    lastError.value = msg
+                    toast.value = "$msg，将自动重试"
+                } else {
+                    lastError.value = null
                 }
+            } else if (aliveCnt == 0) {
+                val msg = if (Store.prefs.proxyMode == "auto")
+                    "未检测到可用代理（含直连），请检查网络或手动配置"
+                else "直连网络不可用"
                 lastError.value = msg
                 toast.value = "$msg，将自动重试"
             } else {
@@ -305,9 +403,19 @@ class ProxyManager {
         if (testing.value) return
         if (cands.value.isEmpty()) { detectAndTest("手动测速"); return }
         testing.value = true
+        lastTestThroughput = !meteredNetwork()
         publish()
         try {
-            testAll(testThroughput = !meteredNetwork())
+            testAll(lastTestThroughput)
+            if (Store.prefs.proxyMode == "manual") {
+                updateManualVerificationFromCandidates()
+            } else if (cands.value.none { it.alive }) {
+                // 全挂也要给用户可见的反馈：旧版静默完成，页面「当前使用 —」看起来像测速失效
+                lastError.value = "测速完成：无可用候选（含直连），请检查网络或手动配置"
+                Store.db.addProxyLog("错误", "手动测速：全部候选不可用")
+            } else {
+                lastError.value = null
+            }
             Store.db.addProxyLog("测速",
                 "手动测速完成，当前最优 ${bestLabel()}（评分 ${"%.2f".format(best?.score ?: 0.0)}）")
         } finally {
@@ -338,12 +446,14 @@ class ProxyManager {
         c.speedMbps = mbps; c.score = score
     }
 
-    /** 计费网络降级：不跑吞吐，仅按延迟评分（1000/(1+lat/300)），排序语义与吞吐分同向。 */
+    /** 计费网络降级：不跑吞吐，仅按延迟评分（1000/(1+lat/300)），排序语义与吞吐分同向。
+     *  保留已有速度值不清空——旧版置 null，移动数据下点「立即测速」会把之前测到的速度全部抹掉
+     *  （速度列集体变「—」，看起来像测速坏了）。 */
     private fun latencyScoreCandidate(c: ProxyCand) {
         val lat = c.latencyMs ?: return
         val score = 1000.0 / (1.0 + lat / 300.0)
-        Store.db.updateCandidate(c.id, lat, null, score, true)
-        c.speedMbps = null; c.score = score
+        Store.db.updateCandidate(c.id, lat, c.speedMbps, score, true)
+        c.score = score
     }
 
     // ---------- 持续优选 ----------
@@ -365,6 +475,9 @@ class ProxyManager {
                 }
                 val interval = Store.prefs.intervalMin * 60_000L
                 if (System.currentTimeMillis() - lastFullMs < interval) continue
+                // 自动优选开关关闭 = 不做周期复测与自动切换（仅保留上面的全挂重试兜底）。
+                // 旧版只拿这个开关控制「切换」toast，复测照跑照切——开关形同虚设。
+                if (!Store.prefs.autoOptimize) continue
                 val prev = bestLabel()
                 detectAndTest("周期复测", testThroughput = !meteredNetwork())
                 val now = bestLabel()
@@ -407,7 +520,13 @@ class ProxyManager {
     }
 
     private fun publish() {
-        cands.value = Store.db.candidates()
+        // Proxy credentials are deliberately not persisted in proxy_candidates; reattach the
+        // in-memory credentials to the refreshed measurements by normalized endpoint identity.
+        fun key(c: ProxyCand) = "${c.type.lowercase()}|${c.host.lowercase()}|${c.port}"
+        val auth = cands.value.associate { key(it) to it.auth }
+        val refreshed = Store.db.candidates().map { it.copy(auth = auth[key(it)].orEmpty()) }
+        cands.value = refreshed
+        best = best?.let { old -> refreshed.firstOrNull { it.id == old.id } ?: old }
         refreshLogs()
     }
 }
