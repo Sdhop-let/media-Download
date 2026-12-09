@@ -1,4 +1,5 @@
 import java.io.File
+import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
@@ -6,6 +7,26 @@ plugins {
     alias(libs.plugins.kotlin.compose)
     id("com.chaquo.python")
 }
+
+val releaseSigningPropertiesPath = System.getenv("ANDROID_KEYSTORE_PROPERTIES")?.takeIf { it.isNotBlank() }
+    ?.let(::File)
+val releaseSigningProperties = Properties().apply {
+    releaseSigningPropertiesPath?.let { propertiesFile ->
+        require(propertiesFile.isFile) { "ANDROID_KEYSTORE_PROPERTIES does not exist: ${propertiesFile.absolutePath}" }
+        propertiesFile.inputStream().use(::load)
+    }
+}
+fun signingValue(environmentName: String, propertyName: String): String? =
+    System.getenv(environmentName)?.takeIf { it.isNotBlank() }
+        ?: releaseSigningProperties.getProperty(propertyName)?.takeIf { it.isNotBlank() }
+val configuredKeystorePath = signingValue("ANDROID_KEYSTORE_PATH", "storeFile")
+val releaseKeystoreFile = configuredKeystorePath?.let { path ->
+    val file = File(path)
+    if (file.isAbsolute) file else File(releaseSigningPropertiesPath?.parentFile ?: rootProject.projectDir, path)
+}
+val releaseStorePassword = signingValue("ANDROID_KEYSTORE_PASSWORD", "storePassword")
+val releaseKeyAlias = signingValue("ANDROID_KEY_ALIAS", "keyAlias")
+val releaseKeyPassword = signingValue("ANDROID_KEY_PASSWORD", "keyPassword")
 
 // T8.8：本机 Windows 构建目录迁到 D 盘——pip 解压数千小文件可能触发安全软件反勒索检测。
 // CI / 其他开发机通过 EP_BUILD_DIR 覆盖；Linux 默认放项目目录的 build-epdownloader/app。
@@ -20,8 +41,7 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.ep.donwnloader"
-        applicationIdSuffix = ".preview"
+        applicationId = "com.ed.alldownload"
         minSdk = 33
         targetSdk = 35
         versionCode = 5
@@ -34,16 +54,19 @@ android {
 
     signingConfigs {
         create("release") {
-            // Release builds require a stable key supplied by the trusted build environment.
-            // Debug builds remain independent and do not need signing secrets.
-            storeFile = System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }?.let(::File)
-            storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
-            keyAlias = System.getenv("ANDROID_KEY_ALIAS")
-            keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+            // Prefer CI environment secrets; local release builds may read an external, untracked properties file.
+            storeFile = releaseKeystoreFile
+            storePassword = releaseStorePassword
+            keyAlias = releaseKeyAlias
+            keyPassword = releaseKeyPassword
         }
     }
 
     buildTypes {
+        debug {
+            // Keep local preview builds installable alongside the production application ID.
+            applicationIdSuffix = ".preview"
+        }
         release {
             isMinifyEnabled = false
             signingConfig = signingConfigs.getByName("release")
@@ -85,13 +108,16 @@ val requireReleaseSigning = tasks.register("requireReleaseSigning") {
     group = "verification"
     description = "Fail release builds unless a stable release keystore is configured."
     doLast {
-        val required = listOf("ANDROID_KEYSTORE_PATH", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD")
-        val missing = required.filter { System.getenv(it).isNullOrBlank() }
-        check(missing.isEmpty()) {
-            "Release signing is not configured. Set GitHub/local environment variables: ${missing.joinToString()}."
+        val missing = buildList {
+            if (releaseKeystoreFile == null) add("storeFile / ANDROID_KEYSTORE_PATH")
+            if (releaseStorePassword == null) add("storePassword / ANDROID_KEYSTORE_PASSWORD")
+            if (releaseKeyAlias == null) add("keyAlias / ANDROID_KEY_ALIAS")
+            if (releaseKeyPassword == null) add("keyPassword / ANDROID_KEY_PASSWORD")
         }
-        val keystore = File(System.getenv("ANDROID_KEYSTORE_PATH"))
-        check(keystore.isFile) { "Release keystore does not exist: ${keystore.absolutePath}" }
+        check(missing.isEmpty()) {
+            "Release signing is not configured. Set these entries in keystore.properties or CI environment: ${missing.joinToString()}."
+        }
+        check(releaseKeystoreFile!!.isFile) { "Release keystore does not exist: ${releaseKeystoreFile.absolutePath}" }
     }
 }
 

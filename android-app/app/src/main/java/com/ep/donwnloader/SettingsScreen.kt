@@ -368,7 +368,7 @@ fun SettingsScreen() {
                 Column(Modifier.padding(top = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Column(Modifier.padding(vertical = 6.dp)) {
                         Text("媒体下载器 Android v$appVersionName", fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                        Text("包名 com.ep.donwnloader", fontSize = 12.sp, lineHeight = 16.sp,
+                        Text("安装包 ID ${ctx.packageName}", fontSize = 12.sp, lineHeight = 16.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(top = 1.dp))
                     }
@@ -422,7 +422,7 @@ fun SettingsScreen() {
                             modifier = Modifier.padding(top = 7.dp))
                     }
                     RowDivider()
-                    Text("素材保存于应用专属目录 Android/data/com.ep.donwnloader/files/downloads",
+                    Text("素材保存于应用专属目录 Android/data/${ctx.packageName}/files/downloads",
                         fontSize = 12.sp, lineHeight = 16.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(vertical = 6.dp))

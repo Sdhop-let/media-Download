@@ -1,7 +1,7 @@
 # 媒体下载器 · 接手文档（Handoff）
 
 > **现状优先（2026-12-08）**：文中 M6–M10、UI 重构和实测段落是按时间追加的历史记录，仍有旧版本/旧视觉细节，不应当作当前规格。项目唯一运行端是原生 Android Kotlin + Jetpack Compose；准确工具链、SDK、应用版本、包名后缀与构建路径以 [Gradle 配置](../android-app/app/build.gradle.kts)、[版本目录](../android-app/gradle/libs.versions.toml)、[Gradle Wrapper](../android-app/gradle/wrapper/gradle-wrapper.properties) 为准。当前 UI 与交互摘要见 [UI_DESIGN.md](UI_DESIGN.md)；[TASKS.md](TASKS.md) 是历史流水账。
-> 当前预览构建设置 `applicationIdSuffix = ".preview"`，APK 包 ID 为 `com.ep.donwnloader.preview`；在发布前须确认是否要移除此后缀并核对签名/升级策略。
+> 正式 Release applicationId 为 `com.ed.alldownload`；Debug 预览构建额外附加 `.preview` 后缀。Release 用维护者外部 `keystore.properties` 中的密钥签名（文件不入库）；GitHub Actions 自动 Release 需要将同一密钥安全配置为 repository secrets。该正式包 ID 从历史 `com.ep.donwnloader` 更换而来，且 v1.3.1 签名证书与 v1.3.0 不同；旧版应用数据不会自动迁移。
 
 ---
 
@@ -13,7 +13,7 @@
 |---|---|---|---|
 | **Android App** | `android-app/` | Kotlin 2.4.10 + Jetpack Compose (BOM 2025.11.01) + AGP 8.9.1 / Gradle Wrapper 8.14.4 | 唯一目标应用，持续迭代 |
 
-Namespace / 基础 applicationId 为 `com.ep.donwnloader`（用户原始拼写，**不要改**）；当前 `defaultConfig` 另设 `.preview` 后缀，所以当前 APK applicationId 为 `com.ep.donwnloader.preview`。最低 Android 13（API 33），compileSdk 36、targetSdk 35、versionName 1.3.1。
+Kotlin namespace 保留历史拼写 `com.ep.donwnloader`（不要随包名一起重命名源码包）；正式 Release applicationId 为 `com.ed.alldownload`，Debug 预览包 ID 为 `com.ed.alldownload.preview`。更改正式 applicationId 会让 Android 将它视作新应用，旧版 `com.ep.donwnloader` 的私有数据库、设置和应用专属目录不会自动迁移。最低 Android 13（API 33），compileSdk 36、targetSdk 35、versionName 1.3.1。
 
 核心能力：X / Instagram / Bluesky 的图片视频下载，支持**系统分享直达自动下载**、收件箱批量队列、素材库（时间/作者视图）、回收站、应用内播放、代理自动优选与 Clash 配置导入。
 

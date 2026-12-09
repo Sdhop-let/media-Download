@@ -65,9 +65,9 @@ Kotlin 2.4 · Jetpack Compose · 内嵌 yt-dlp · 代理自动优选 · 系统�
 
 - **[下载最新 APK](https://github.com/Sdhop-let/media-Download/releases/latest)**（也可从应用内：设置 → 关于 → 检查更新）
 - 要求 **Android 13（API 33）及以上**
-- 新发布的 GitHub Release APK 使用仓库 Secrets 中配置的稳定 release keystore 签名；使用同一 release key 的后续版本可覆盖安装并保留数据
-- 当前 Gradle `defaultConfig` 设置 `applicationIdSuffix = ".preview"`，所以目前构建的 APK 安装包 ID 是 `com.ep.donwnloader.preview`；确认正式包 ID / 签名迁移策略后，再用于覆盖原正式版。
-- 此前通过 CI 发布的 debug 签名 APK 与新的 release 签名不同，**不能原地升级**：若包 ID 也不同，则会作为另一应用安装；卸载旧版会删除该旧应用的本地数据
+- 正式 Release application ID：`com.ed.alldownload`；Debug 预览包 ID：`com.ed.alldownload.preview`
+- v1.3.1 正式包 ID 从旧版 `com.ep.donwnloader` 更名；Android 会将其作为新应用安装，不会自动迁移旧应用的数据库、设置或私有下载目录。请先保留旧版并自行备份/转移媒体，再安装新版。
+- v1.3.1 使用维护者提供的 keystore 签名；其签名证书与 v1.3.0 不同。由于包名也已变更，本版作为独立新应用安装，不会接管旧版数据；之后同包名且同一 release 签名的版本可覆盖升级。
 - 首次启动授予通知权限（用于后台下载进度通知）
 
 ---
@@ -100,13 +100,14 @@ Kotlin 2.4 · Jetpack Compose · 内嵌 yt-dlp · 代理自动优选 · 系统�
 
 ## 🔨 从源码构建
 
-```bash
-# 环境要求：JDK 21 + Android SDK（API 36）+ Python 3.12（Chaquopy 构建期解释器）；安装设备需 Android 13 / API 33+
+```powershell
+# 环境要求：JDK 21 + Android SDK（API 36）+ Python 3.12（Chaquopy）；安装设备需 Android 13 / API 33+
 cd android-app
-./gradlew assembleDebug
+$env:ANDROID_KEYSTORE_PROPERTIES = "<local path to keystore.properties>"
+.\gradlew.bat :app:assembleRelease
 ```
 
-- 产物位于 `<EP_BUILD_DIR>/outputs/apk/debug/app-debug.apk`；未设置时默认是 `android-app/build-epdownloader/app`，若 Windows 检测到旧 D 盘构建目录则继续复用该目录
+- Release 产物位于 `<EP_BUILD_DIR>/outputs/apk/release/app-release.apk`；Debug 预览包位于 `<EP_BUILD_DIR>/outputs/apk/debug/app-debug.apk`。未设置时使用 `EP_BUILD_DIR` 规则选择构建目录（见下文）
 - Android SDK 与应用版本配置（`minSdk` / `targetSdk` / `compileSdk`、`versionName` / `versionCode`）位于 `android-app/app/build.gradle.kts`
 - 构建目录可用环境变量 `EP_BUILD_DIR` 覆盖
 - Chaquopy 构建期 Python 解释器优先通过环境变量 `CHAQUOPY_BUILD_PYTHON` 指定；Windows 自动采用可用的 `D:/Python312/python.exe`，否则尝试 `python`；CI 使用 `actions/setup-python` 提供 Python 3.12
@@ -114,14 +115,14 @@ cd android-app
 
 ### 发布新版本
 
-1. **首次发布只需配置一次签名 Secrets**：在可信任的维护设备上生成并妥善离线备份 release keystore；不要提交 keystore 到仓库。进入仓库 **Settings → Secrets and variables → Actions**，添加以下 repository secrets：
+1. **Release 签名**：在维护者可信设备上妥善备份 release keystore；不要提交 keystore 或 `keystore.properties`。本地签名构建把 `ANDROID_KEYSTORE_PROPERTIES` 指向该属性文件。若要用 GitHub Actions 自动构建发布，需将相同密钥配置到仓库 **Settings → Secrets and variables → Actions**：
    - `ANDROID_KEYSTORE_BASE64`：keystore 文件内容的 Base64 编码
    - `ANDROID_KEYSTORE_PASSWORD`：keystore 密码
    - `ANDROID_KEY_ALIAS`：密钥别名
    - `ANDROID_KEY_PASSWORD`：密钥密码
    后续每次发布必须继续使用同一 keystore 和同一组凭据。CI 会把 keystore 解码到 runner 临时目录，通过环境变量供 Gradle release 签名配置读取并构建 `assembleRelease`；密钥缺失、无法读取或生成 APK 的签名与该 keystore 不一致时，工作流会失败，不会上传或发布 debug 签名 APK。
 2. 在 `android-app/app/build.gradle.kts` 更新 `versionName`，并且**每次发布都递增 `versionCode`**；可附 `release/RELEASE_NOTES-<tag>.md`（缺省时 Release 说明自动生成）。
-3. 提交并推送 `v*` tag（例如 `v1.3.1`）。GitHub Actions 验证 APK 使用配置的 release key 后，上传 Actions artifact 并将 APK 附加到同 tag 的 GitHub Release。
+3. 配置全部四个 Actions signing secrets 后，推送 `v*` tag 可由 GitHub Actions 自动签名构建并发布。若 keystore 仅保存在维护者本地，不要上传密钥；应本地执行 `assembleRelease`，再把签名 APK 手动附加到对应 GitHub Release。
 
 > **签名迁移提醒**：此前通过 CI 发布的 debug 签名 APK 不能原地转换为新的 release 签名更新；安装正式 release 版前需要卸载旧版，卸载会删除本地应用数据。之后使用同一 keystore 签名的版本可正常覆盖升级。
 

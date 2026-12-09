@@ -128,5 +128,6 @@
 - Compose 原生四项底部导航承载八个设计屏/状态：`DownloadScreen`（首页、任务、多选）、`LibraryScreen`（时间素材库、作者分组）、`ProxyScreen`（代理）、`SettingsScreen`（设置类别/详情）；设计稿状态不是 8 个 Android route。
 - COUI-Kit 当前主界面固定浅色蓝色；设置根为五个手风琴类别，代理在独立底部 tab。旧的 Glass/Monet 深浅主题截图与规范仅属历史。
 - 功能核查修正：全库“全部下载”不再受 300 项 inbox 列表分页限制，多选可加载更多，并在活动任务达 50 项时等待空位继续提交；作者列表按素材数排序、显示实际最近下载时间；任务标签用数据库全量计数，分页标题显示已载入/总数；进入作者视图清除隐藏筛选；Bluesky 上限输入有范围反馈；代理显示当前线路验证/指标，可编辑复测间隔、立即测速及清除已导入配置。
+- 正式 Release 包名更新为 `com.ed.alldownload`，Debug 预览包仍为 `com.ed.alldownload.preview`；旧 `com.ep.donwnloader` 私有应用数据不会随 package rename 自动迁移。
 - 设计稿“暂停”未伪装为可用操作：当前任务引擎没有暂停 API，任务卡提供真实取消/重试。
 - 验证：` :app:assembleDebug ` 本地构建成功；本次会话无连接的 Android 模拟器/设备，未做设备交互/截图对比。` :app:testDebugUnitTest ` 曾因 Gradle 测试 worker 类加载失败而未完成，不能标记为通过。
