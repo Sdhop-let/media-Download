@@ -43,7 +43,7 @@
     - ② Chaquopy 坐标：开源版 16.0.0 在 Maven Central（`com.chaquo.python`），AGP 7.0–8.8 / minSdk≥24 兼容本项目 ✅
     - ③ Gradle 接入：root plugins + app 插件 + `chaquopy { defaultConfig { version="3.12"; buildPython=listOf("D:/Python312/python.exe") } }`（Kotlin DSL 中 buildPython 是 List 不是 String）；abiFilters arm64-v8a+x86_64 ✅
     - ④ app/src/main/python/engine.py：YoutubeDL extract_info(skip_download) 递归展开 playlist → 挑 http 渐进式直链（拒 HLS/DASH）→ 规范化 JSON（posts[]/media[]）✅
-    - ⑤ Kotlin 桥：YtDlp.kt（ensure/warmup/fallbackPlan + Netscape cookies.txt 写 cacheDir：X 域 auth_token+ct0 双写 x.com/twitter.com、IG sessionid）；TaskManager.run() 在原生提取 plan.error 时降级；Store.init 后台预热 ✅
+    - ⑤ Kotlin 桥：YtDlp.kt（ensure/warmup/fallbackPlan + 根据用户配置生成临时 Netscape Cookie 文件）；TaskManager.run() 在原生提取 plan.error 时降级；Store.init 后台预热 ✅
     - ⑥ 包体：abiFilters 双 ABI，APK 12→55.8MB ✅
     - ⚠️ 与原方案的重大偏差（安全软件血泪）：**构建期 pip 装包必死**——pip --target 解压数千文件后，联想安全软件反勒索启发式把 buildPython venv 的 python.exe 挂死（TaskBuilder.execBuildPython waitFor 永久等待；手动跑官方 D:\Python312\python.exe pip 正常退出）。绕行：**不用 pip {} 配置，yt-dlp 2026.8.19 + PySocks 1.7.1 纯 Python 源码直接放 src/main/python/**（Chaquopy 编译为 app.imy 5.4MB，含 yt_dlp 1083 文件 + engine.pyc + socks.pyc）。Chaquopy Maven 组件（target/runtime 16.0.0）也被 GFW 卡死，已镜像到 D:\AndroidDev\maven-local 并在 settings.gradle.kts 置顶。构建目录迁 D:\AndroidDev\build-epdownloader（layout.buildDirectory）
     - 待真机验证：X 受限内容单推（需 Cookie）、X 主页（需 Cookie）、IG 帖子（需 sessionid）；yt-dlp 无 brotli（可选依赖，未打包，影响小）
@@ -119,7 +119,7 @@
 - ✅ 失效登记清扫：syncExternalDirLocked 在候选收集后、登记前执行——`Db.externalDirRows(prefix, base)`（新查询，带 file_path，含回收站条目）找出登记路径不在本次候选集且文件确已不存在的条目 → `MediaFiles.deleteDisk` 清缩略图 → `hardDeleteMedia` 硬删登记行；posts/authors 留孤儿（与目录退订同语义，再同步可复用）；mediaVersion++ 驱动素材库即时刷新
 - 安全前提：清扫只在目录枚举成功后执行（useApi 过 isDirectory；root 通道 listTree 失败早已抛 UNREACHABLE），存在性判定与登记同源（File.exists / 全量枚举集合），临时不可读不会误判为已删除
 - ✅ ExternalSyncReport 增 stale 字段；设置页结果文案追加「清理失效登记 N」；说明文字补「对方删除的文件同步时自动解除登记（启动与后台周期会自动同步）」
-- ✅ 真机验证（3B161X007XP00000）：覆盖安装后冷启动，logcat `syncExternalDir: 清扫失效登记 216 条（文件已从目录消失）`——用户库中 216 条失效 Edqiu 登记在首次启动自动清扫完成
+- ✅ 真机验证（ColorOS 设备，2026-10-25）：覆盖安装后冷启动，logcat `syncExternalDir: 清扫失效登记 216 条（文件已从目录消失）`——测试用户库中的 216 条失效 Edqiu 登记在首次启动自动清扫完成
 
 ## M12 当前原生 UI 对齐与功能核查（2026-12-08）
 

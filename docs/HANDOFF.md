@@ -207,7 +207,7 @@ fun XxxScreen() {
 |---|---|---|
 | X/Twitter | 单推下载（fxtwitter 免登录） | ✅ |
 | | 主页批量（syndication 实验性） | ⚠️ 免登录不稳定，可配 Cookie |
-| | 受限内容 Cookie（auth_token+ct0 手动粘贴） | ✅ |
+| | 受限内容 Cookie（应用内登录后配置/手动粘贴） | ✅ |
 | Instagram | 帖子/主页（移动 API + sessionid） | ⚠️ 实验性，Cookie 需手动导出、会过期 |
 | Bluesky | 帖子/主页/视频（公共 API 免登录，视频走 getBlob） | ✅ |
 | 分享直达 | SEND/SEND_MULTIPLE → 捕获 → 自动下载（可关） | ✅ 真机实测（X 主页 13 文件、Bluesky 67 文件） |
