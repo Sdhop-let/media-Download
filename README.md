@@ -17,22 +17,6 @@ Kotlin 2.4 · Jetpack Compose · 内嵌 yt-dlp · 代理自动优选 · 系统�
 
 ---
 
-## 📸 应用预览
-
-### 旧版界面预览（历史截图）
-
-以下 `edqiu-restyle-*` 截图来自旧版界面，**不代表当前 COUI/ColorOS 风格改版后的 UI**。新界面截图将在真机/模拟器验收后更新。
-
-| 旧版收件箱 | 旧版素材库 | 旧版设置 |
-|:---:|:---:|:---:|
-| ![旧版收件箱](docs/edqiu-restyle-inbox.png) | ![旧版素材库](docs/edqiu-restyle-library.png) | ![旧版设置](docs/edqiu-restyle-settings.png) |
-| **旧版外观** | **旧版深色主题** | **旧版代理页** |
-| ![旧版外观](docs/edqiu-restyle-appearance.png) | ![旧版深色](docs/edqiu-restyle-dark.png) | ![旧版代理](docs/edqiu-restyle-proxy.png) |
-
-> **当前界面风格：COUI / ColorOS 原生应用体验**。当前 Android 界面按浅色蓝色设计（页面底色 `#F0F1F2`、主强调色 `#0080FF`、操作蓝 `#0066CC`），使用不透明实色表面和四项常驻底部导航；不提供深色/强调色切换。设置首页按类别手风琴组织，代理仍从底部「代理」标签进入。以上历史截图仅供查看旧版演进，不是当前视觉验收材料。
-
----
-
 ## ✨ 功能特性
 
 ### 平台支持
