@@ -37,6 +37,10 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Make Gradle wrapper executable
+        working-directory: android-app
+        run: chmod +x gradlew
+
       - name: Run unit tests and Android lint
         working-directory: android-app
         env:
@@ -77,10 +81,6 @@ jobs:
             echo "::error::The release keystore or configured signing key is invalid."
             exit 1
           fi
-
-      - name: Make Gradle wrapper executable
-        working-directory: android-app
-        run: chmod +x gradlew
 
       - name: Build signed release APK
         working-directory: android-app
